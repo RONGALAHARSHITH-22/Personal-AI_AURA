@@ -9,6 +9,13 @@ import httpx
 
 from db import record_incident
 from device_control import TOOL_REGISTRY, WEBSITE_SHORTCUTS, get_battery_status, get_system_telemetry
+from multilingual import (
+    detect_language,
+    get_phrase,
+    is_mixed_language,
+    normalize_command_clause,
+    split_clauses,
+)
 from self_healing import classify_severity, log_event
 
 SYSTEM_PROMPT = (
@@ -46,7 +53,23 @@ def _normalize_step(step: Dict[str, Any], idx: int) -> Dict[str, Any]:
 
 
 def plan_from_text(task_text: str) -> List[Dict[str, Any]]:
-    """Deterministic, safe intent router covering natural desktop commands and multi-step goals."""
+    """Deterministic, safe intent router covering single and multi-clause English/Telugu commands."""
+    clauses = split_clauses(task_text)
+    if len(clauses) > 1:
+        combined_steps: List[Dict[str, Any]] = []
+        for clause in clauses:
+            normalized = normalize_command_clause(clause)
+            sub_steps = _plan_single_clause(normalized)
+            for s in sub_steps:
+                s["id"] = f"step_{len(combined_steps) + 1}"
+                combined_steps.append(s)
+        if combined_steps:
+            return combined_steps
+
+    return _plan_single_clause(normalize_command_clause(_strip_wake_word(task_text)))
+
+
+def _plan_single_clause(task_text: str) -> List[Dict[str, Any]]:
     raw = _strip_wake_word(task_text)
     t = raw.lower().strip()
     steps: List[Dict[str, Any]] = []
@@ -224,35 +247,39 @@ async def _call_single_provider(
     return _builtin_reply(messages[-1]["content"] if messages else "")
 
 
-def _builtin_reply(user_text: str) -> str:
+def _builtin_reply(user_text: str, lang: str = "en") -> str:
     clean = _strip_wake_word(user_text)
     lower = clean.lower()
 
-    if any(k in lower for k in ("how are you", "how's it going", "how are things")):
-        return "I'm doing great! What can I help you with today?"
-    if lower in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening"):
-        return "Hey! I'm here and ready. What do you need?"
+    if any(k in lower for k in ("how are you", "how's it going", "how are things", "ela unnav", "ela unnaru")) or "ఎలా ఉన్నారు" in clean or "ఎలా ఉన్నావ్" in clean:
+        return get_phrase("greeting", lang)
+    if lower in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening", "namaste", "నమస్కారం"):
+        return get_phrase("ready", lang)
     if "who are you" in lower or "what is your name" in lower:
-        return "I'm Aura, your personal desktop assistant. I can chat by voice, run tasks, manage apps and files with your permission, and keep an eye on system health."
+        return "I'm Aura, your desktop AI companion. I stay ready for voice conversations, manage approved apps and files, keep memories synced with OneDrive, and monitor system health."
     if "what can you do" in lower or lower == "help":
-        return "I can open apps and websites, check battery or system performance, find files, create folders, take screenshots, remember preferences, and monitor backend health."
-    if "time" in lower and "date" not in lower:
-        return f"It's {time.strftime('%I:%M %p').lstrip('0')}."
+        return "I can chat in English or Telugu, open apps and websites, check battery or system health, find files, create folders, take screenshots, sync memories to OneDrive, and run multi-step tasks."
+    if ("time" in lower and "date" not in lower) or "samayam" in lower or "సమయం" in clean:
+        now_str = time.strftime("%I:%M %p").lstrip("0")
+        return f"ఇప్పుడు సమయం {now_str}." if lang == "te" else f"It's {now_str}."
     if "date" in lower or "today" in lower:
-        return f"Today is {time.strftime('%A, %B %d, %Y')}."
-    if "battery" in lower:
+        date_str = time.strftime("%A, %B %d, %Y")
+        return f"ఈరోజు {date_str}." if lang == "te" else f"Today is {date_str}."
+    if "battery" in lower or "బ్యాటరీ" in clean:
         bat = get_battery_status()
         if bat and bat.get("percent") is not None:
             plugged = " and plugged in" if bat.get("pluggedIn") else ""
+            if lang == "te":
+                return f"మీ బ్యాటరీ {bat['percent']} శాతం ఉంది."
             return f"Your battery is currently at {bat['percent']} percent{plugged}."
         return "I couldn't read a battery sensor on this device."
-    if "thank" in lower:
-        return "Anytime! Let me know if you need anything else."
-    if "joke" in lower:
-        return "Why do programmers prefer dark mode? Because light attracts bugs."
+    if "thank" in lower or "dhanyavada" in lower or "ధన్యవాదాలు" in clean:
+        return get_phrase("thanks", lang)
     if "why isn't" in lower or "not working" in lower or "error" in lower:
-        return "I can check the health logs and diagnostics for you. Open Device Control to inspect incidents, or ask me to run a system check."
-    return f"Got it. I heard \"{clean}\". You can connect a cloud LLM or Ollama in Settings for open-ended reasoning, or ask me to open apps, check battery, find files, or run diagnostics."
+        return "I can check the health logs and diagnostics for you. Open Settings → Self-Healing to review incidents."
+    if lang == "te":
+        return f"మీరు \"{clean}\" అని చెప్పారు. నేను యాప్స్ ఓపెన్ చేయగలను, బ్యాటరీ చెక్ చేయగలను, లేదా సెట్టింగ్స్‌లో AI ప్రొవైడర్ కనెక్ట్ చేయండి."
+    return f"Got it. I heard \"{clean}\". Connect a cloud LLM or Ollama in Settings for open-ended reasoning, or ask me to open apps, check battery, find files, or run diagnostics."
 
 
 def detect_memory_hint(user_text: str) -> Optional[Dict[str, str]]:
@@ -280,7 +307,9 @@ async def generate_chat_turn(
     model: str = "",
     fallback_provider: str = "builtin",
     fallback_model: str = "",
+    fallback_api_key: Optional[str] = None,
     ollama_url: str = "http://localhost:11434",
+    preferred_language: str = "auto",
 ) -> Dict[str, Any]:
     last_user = ""
     for m in reversed(messages):
@@ -288,19 +317,32 @@ async def generate_chat_turn(
             last_user = m["content"]
             break
 
+    lang = detect_language(last_user, preferred=preferred_language)
+    mixed = is_mixed_language(last_user)
+
     # Check if this is an actionable desktop command or multi-step task
     steps = plan_from_text(last_user)
     if steps:
         if len(steps) == 1:
-            spoken = f"Got it — {steps[0]['description'].lower()}."
+            spoken = (
+                f"సరే — {steps[0]['description']}."
+                if lang == "te" and not mixed
+                else f"Got it — {steps[0]['description'].lower()}."
+            )
             mode = "tool"
         else:
-            spoken = f"I've put together a {len(steps)}-step plan for that."
+            spoken = (
+                f"{len(steps)} దశల ప్లాన్ సిద్ధం చేశాను."
+                if lang == "te" and not mixed
+                else f"I've put together a {len(steps)}-step plan for that."
+            )
             mode = "task"
         return {
             "content": spoken,
             "mode": mode,
             "steps": steps,
+            "language": lang,
+            "mixedLanguage": mixed,
             "provider": "router",
             "fallbackUsed": False,
         }
@@ -312,19 +354,25 @@ async def generate_chat_turn(
             "content": f"I'll remember that: {mem_hint['key']} — {mem_hint['value']}.",
             "mode": "memory",
             "steps": [],
+            "language": lang,
             "memoryHint": mem_hint,
             "provider": "router",
             "fallbackUsed": False,
         }
 
-    sys_prompt = SYSTEM_PROMPT + _format_memories_context(memories)
+    lang_instruction = (
+        "\nRespond concisely in natural Telugu (తెలుగు) unless the user uses English."
+        if lang == "te" and not mixed
+        else ("\nThe user mixes English and Telugu; respond naturally and concisely." if mixed else "")
+    )
+    sys_prompt = SYSTEM_PROMPT + lang_instruction + _format_memories_context(memories)
     primary = (provider or "builtin").lower()
     fallback = (fallback_provider or "builtin").lower()
 
     if primary != "builtin":
         try:
             reply = await _call_single_provider(primary, model, api_key, ollama_url, messages, sys_prompt)
-            return {"content": reply, "mode": "chat", "steps": [], "provider": primary, "fallbackUsed": False}
+            return {"content": reply, "mode": "chat", "steps": [], "language": lang, "mixedLanguage": mixed, "provider": primary, "fallbackUsed": False}
         except Exception as exc:
             log_event("WARNING", f"Primary AI provider '{primary}' failed: {exc}", "ai_brain")
             record_incident(
@@ -336,23 +384,39 @@ async def generate_chat_turn(
                 details=str(exc),
             )
             if fallback != "builtin" and fallback != primary:
-                try:
-                    reply = await _call_single_provider(fallback, fallback_model, api_key, ollama_url, messages, sys_prompt)
-                    return {"content": reply, "mode": "chat", "steps": [], "provider": fallback, "fallbackUsed": True}
-                except Exception as exc2:
-                    log_event("ERROR", f"Fallback AI provider '{fallback}' failed: {exc2}", "ai_brain")
+                # Never reuse primary cloud provider's API key for a different cloud provider
+                fb_requires_key = fallback in ("gemini", "openai", "openrouter", "anthropic")
+                if not fb_requires_key or fallback_api_key:
+                    try:
+                        reply = await _call_single_provider(
+                            fallback,
+                            fallback_model,
+                            fallback_api_key if fb_requires_key else None,
+                            ollama_url,
+                            messages,
+                            sys_prompt,
+                        )
+                        return {"content": reply, "mode": "chat", "steps": [], "language": lang, "mixedLanguage": mixed, "provider": fallback, "fallbackUsed": True}
+                    except Exception as exc2:
+                        log_event("ERROR", f"Fallback AI provider '{fallback}' failed: {exc2}", "ai_brain")
+                else:
+                    log_event("WARNING", f"Skipping fallback provider '{fallback}': no dedicated fallback API key supplied.", "ai_brain")
             return {
-                "content": _builtin_reply(last_user),
+                "content": _builtin_reply(last_user, lang=lang),
                 "mode": "chat",
                 "steps": [],
+                "language": lang,
+                "mixedLanguage": mixed,
                 "provider": "builtin",
                 "fallbackUsed": True,
             }
 
     return {
-        "content": _builtin_reply(last_user),
+        "content": _builtin_reply(last_user, lang=lang),
         "mode": "chat",
         "steps": [],
+        "language": lang,
+        "mixedLanguage": mixed,
         "provider": "builtin",
         "fallbackUsed": False,
     }

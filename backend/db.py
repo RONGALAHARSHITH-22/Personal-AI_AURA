@@ -17,6 +17,7 @@ _CONN: Optional[sqlite3.Connection] = None
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "theme": "dark",
+    "uiMode": "workspace",
     "voiceEnabled": True,
     "voiceName": "",
     "voiceRate": 1.0,
@@ -26,12 +27,21 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "wakeWordEnabled": False,
     "wakeWordPhrase": "hey aura",
     "memoryEnabled": True,
+    "language": "auto",
+    "speechLocale": "en-IN",
+    "autoDetectLanguage": True,
     "provider": "builtin",
     "model": "aura-local",
     "fallbackProvider": "builtin",
     "fallbackModel": "aura-local",
     "ollamaUrl": "http://localhost:11434",
     "autoConfirmControl": False,
+    "companionSize": 1.0,
+    "alwaysOnTop": True,
+    "clickThrough": False,
+    "startWithWindows": False,
+    "proactiveNotifications": True,
+    "autoSyncOneDrive": True,
 }
 
 

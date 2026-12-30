@@ -80,6 +80,38 @@ export const auraApi = {
   // Chat
   chat: (payload) => request('/api/chat', { method: 'POST', body: JSON.stringify(payload) }, 1),
 
+  // Proactive & Languages
+  languages: () => request('/api/languages'),
+  proactiveCheck: () => request('/api/proactive/check', {}, 0),
+
+  // Permissions & UAC
+  parseVerbalApproval: (text) =>
+    request('/api/permissions/parse-verbal', { method: 'POST', body: JSON.stringify({ text }) }, 0),
+  activePermissions: () => request('/api/permissions/active'),
+  permissionHistory: () => request('/api/permissions/history'),
+  grantPermission: (payload) =>
+    request('/api/permissions/grant', { method: 'POST', body: JSON.stringify(payload) }, 0),
+  revokePermission: (id) =>
+    request(`/api/permissions/revoke/${id}`, { method: 'DELETE' }, 0),
+  revokeAllPermissions: () =>
+    request('/api/permissions/revoke-all', { method: 'POST' }, 0),
+  uacExecute: (command, reason, confirmed) =>
+    request(
+      '/api/permissions/uac-execute',
+      { method: 'POST', body: JSON.stringify({ command, reason, confirmed }) },
+      0
+    ),
+
+  // OneDrive
+  onedriveStatus: () => request('/api/onedrive/status', {}, 0),
+  onedriveConfig: (payload) =>
+    request('/api/onedrive/config', { method: 'PUT', body: JSON.stringify(payload) }, 0),
+  onedriveAuthStart: () => request('/api/onedrive/auth/start', { method: 'POST' }, 0),
+  onedriveAuthPoll: () => request('/api/onedrive/auth/poll', { method: 'POST' }, 0),
+  onedriveDisconnect: () => request('/api/onedrive/disconnect', { method: 'POST' }, 0),
+  onedriveSync: () => request('/api/onedrive/sync', { method: 'POST' }, 0),
+  onedriveExportMemory: () => request('/api/onedrive/export-memory', {}, 0),
+
   // Tasks & Device Control
   tools: () => request('/api/agent/tools'),
   tasks: () => request('/api/agent/tasks'),
