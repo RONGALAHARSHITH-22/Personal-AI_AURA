@@ -70,6 +70,15 @@ AURA is a functional personal AI assistant that unites 3D graphics, speech recog
 - Node.js (v18+ recommended)
 - Python 3.10+ (with virtual environment)
 
+### Desktop App (Standalone Floating Hologram Mode)
+```bash
+npm install
+npm run desktop
+```
+- Press `Ctrl+Shift+A` anytime to show/hide AURA.
+- Click **HOLOGRAM** in the header (or say/type `"hologram mode"`) to switch to the transparent always-on-top desktop overlay.
+- The desktop shell automatically starts the local FastAPI backend on `127.0.0.1:8000` with a per-launch session token (`X-AURA-Token`).
+
 ### 1. Backend Setup (FastAPI)
 ```bash
 cd backend
@@ -100,7 +109,7 @@ Open `http://localhost:3000` in your web browser.
 ## 🧪 Testing
 
 ### Backend Automated Test Suite
-Run the 8 automated API and security tests:
+Run the 10 automated API, device-control, and security guardrail tests:
 ```bash
 backend\.venv\Scripts\python backend\tests\test_api.py
 ```
@@ -108,14 +117,17 @@ Output:
 ```
 [PASS] /api/health passed
 [PASS] /api/system/info passed: Windows AMD64
+[PASS] /api/agent/tools passed with 19 tools
 [PASS] /api/chat (dance detection) passed
-[PASS] /api/agent/plan passed with 2 stages
+[PASS] /api/agent/plan (diagnostics) passed with 2 stages
+[PASS] /api/agent/plan (open_application) passed
 [PASS] /api/agent/execute-step passed
-[PASS] Security guardrail confirmation test passed (HTTP 403 on unconfirmed action)
+[PASS] Security guardrail confirmation test passed (HTTP 403 on unconfirmed Tier-3 action)
+[PASS] /api/agent/execute-step (list_windows) passed
 [PASS] /api/agent/execute-step (code_generator) passed
 [PASS] /api/agent/execute-step (document_summary) passed
 
-ALL 8 AURA BACKEND TESTS PASSED SUCCESSFULLY!
+ALL 10 AURA BACKEND TESTS PASSED SUCCESSFULLY!
 ```
 
 ### Production Build Validation
@@ -130,10 +142,14 @@ npm run build
 ```
 ├── backend/
 │   ├── .env.example          # Backend environment variables
-│   ├── main.py               # FastAPI application, agent tools, telemetry, chat engine
+│   ├── device_control.py     # Risk-tiered Windows device-control tools & registry (19 tools)
+│   ├── main.py               # FastAPI application, LLM planner, telemetry, chat engine
 │   ├── requirements.txt      # FastAPI, Uvicorn, Pydantic, Psutil
 │   └── tests/
-│       └── test_api.py       # 8 automated unit & security guardrail tests
+│       └── test_api.py       # 10 automated unit, device-control & security tests
+├── electron/
+│   ├── main.cjs              # Electron shell, backend sidecar launcher, tray, hologram overlay
+│   └── preload.cjs           # Context-isolated IPC bridge (window.auraDesktop)
 ├── public/
 ├── src/
 │   ├── components/

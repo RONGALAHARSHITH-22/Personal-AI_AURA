@@ -48,7 +48,7 @@ export default function SecurityConfirmationModal({
             "{step.description}"
           </div>
           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '4px' }}>
-            TOOL: <code style={{ color: colorHex }}>{step.tool}</code> | PARAMETERS: <code style={{ color: 'var(--text-main)' }}>{JSON.stringify(step.params || {})}</code>
+            RISK TIER: <code style={{ color: step.tier >= 3 ? '#ff003c' : '#ffaa00' }}>TIER {step.tier || 2}</code> | TOOL: <code style={{ color: colorHex }}>{step.tool}</code> | PARAMETERS: <code style={{ color: 'var(--text-main)' }}>{JSON.stringify(step.params || {})}</code>
           </span>
         </div>
 

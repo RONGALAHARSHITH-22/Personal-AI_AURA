@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { Mic, MicOff, Send, Maximize2 } from 'lucide-react';
 import AuraFullBodyAvatar from './components/AuraFullBodyAvatar';
 import HUDHeader from './components/HUDHeader';
 import AuraTaskPanel from './components/AuraTaskPanel';
@@ -58,6 +59,8 @@ export default function App() {
 
   // View Mode: 'split' | 'stage' | 'tasks' | 'chat'
   const [viewMode, setViewMode] = useState('split');
+  const [isOverlayMode, setIsOverlayMode] = useState(false);
+  const [overlayInput, setOverlayInput] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [isWakeWordActive, setIsWakeWordActive] = useState(true);
 
@@ -126,6 +129,39 @@ export default function App() {
       musicService.stop();
     };
   }, []);
+
+  // Sync transparent hologram overlay mode with CSS & Electron shell
+  useEffect(() => {
+    document.documentElement.classList.toggle('aura-overlay-mode', isOverlayMode);
+    document.body.classList.toggle('aura-overlay-mode', isOverlayMode);
+  }, [isOverlayMode]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.auraDesktop?.onOverlayModeChanged) return;
+    return window.auraDesktop.onOverlayModeChanged((enabled) => {
+      setIsOverlayMode(Boolean(enabled));
+    });
+  }, []);
+
+  const handleToggleOverlayMode = async (targetState) => {
+    const next = typeof targetState === 'boolean' ? targetState : !isOverlayMode;
+    setIsOverlayMode(next);
+    if (typeof window !== 'undefined' && window.auraDesktop?.setOverlayMode) {
+      await window.auraDesktop.setOverlayMode(next);
+    }
+  };
+
+  const handleOverlayPointerEnter = () => {
+    if (isOverlayMode && typeof window !== 'undefined' && window.auraDesktop?.setIgnoreMouseEvents) {
+      window.auraDesktop.setIgnoreMouseEvents(false);
+    }
+  };
+
+  const handleOverlayPointerLeave = () => {
+    if (isOverlayMode && typeof window !== 'undefined' && window.auraDesktop?.setIgnoreMouseEvents) {
+      window.auraDesktop.setIgnoreMouseEvents(true);
+    }
+  };
 
   // Handle User Message from Chat or Voice with direct command execution
   const handleSendMessage = async (userText) => {
@@ -212,8 +248,16 @@ export default function App() {
       actionExecuted = true;
     }
 
-    // 6. View Mode Switching
-    if (lower.includes('stage view') || lower.includes('3d stage') || lower.includes('fullscreen 3d')) {
+    // 6. View Mode & Hologram Overlay Switching
+    if (lower.includes('hologram mode') || lower.includes('overlay mode') || lower.includes('floating mode') || lower.includes('desktop hologram')) {
+      handleToggleOverlayMode(true);
+      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Deploying **Floating Desktop Hologram Overlay**, Sir. I am now anchored directly over your workspace.";
+      actionExecuted = true;
+    } else if (lower.includes('exit overlay') || lower.includes('full app') || lower.includes('normal mode')) {
+      handleToggleOverlayMode(false);
+      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Restoring **Full JARVIS Command Dashboard**.";
+      actionExecuted = true;
+    } else if (lower.includes('stage view') || lower.includes('3d stage') || lower.includes('fullscreen 3d')) {
       setViewMode('stage');
       customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Switching display interface to **3D STAGE FOCUS** view.";
       actionExecuted = true;
@@ -244,8 +288,31 @@ export default function App() {
       actionExecuted = true;
     }
 
-    // 8. Agent Task Protocols
-    if (lower.includes('diagnos') || lower.includes('system health') || lower.includes('run diagnostics')) {
+    // 8. Agent Task & Device Control Protocols
+    const isDeviceControlIntent =
+      /^(open|launch|close|kill|focus|minimize|switch to|run command|powershell|exec)\s+/.test(lower) ||
+      lower.includes('list window') ||
+      lower.includes('open windows') ||
+      lower.includes('running windows') ||
+      lower.includes('volume up') ||
+      lower.includes('volume down') ||
+      lower.includes('mute') ||
+      lower.includes('unmute') ||
+      lower.includes('play pause') ||
+      lower.includes('next track') ||
+      lower.includes('previous track') ||
+      lower.includes('screenshot') ||
+      lower.includes('capture screen') ||
+      lower.includes('clipboard') ||
+      lower.includes('lock screen') ||
+      lower.includes('lock pc') ||
+      lower.includes('list files');
+
+    if (isDeviceControlIntent) {
+      handleLaunchAgentTask(userText);
+      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + `Initiating JARVIS device-control protocol for **"${userText}"**, Sir.`;
+      actionExecuted = true;
+    } else if (lower.includes('diagnos') || lower.includes('system health') || lower.includes('run diagnostics')) {
       handleLaunchAgentTask('Run full system telemetry diagnostics');
       customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Autonomous diagnostic protocol initiated. Inspecting CPU, memory, and WebGL telemetry pipelines.";
       actionExecuted = true;
@@ -334,6 +401,128 @@ export default function App() {
     setIsHumActive(nextState);
   };
 
+  if (isOverlayMode) {
+    return (
+      <div style={{ width: '100vw', height: '100vh', position: 'relative', pointerEvents: 'none', overflow: 'hidden' }}>
+        {/* Floating Hologram Stage (Bottom-Right) */}
+        <div
+          onMouseEnter={handleOverlayPointerEnter}
+          onMouseLeave={handleOverlayPointerLeave}
+          style={{
+            position: 'fixed',
+            bottom: '18px',
+            right: '18px',
+            width: '380px',
+            height: '470px',
+            pointerEvents: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            borderRadius: '14px',
+            border: `1px solid ${currentColor.hex}55`,
+            background: 'radial-gradient(circle at 50% 45%, rgba(0, 240, 255, 0.12), rgba(5, 8, 17, 0.25) 75%)',
+            backdropFilter: 'blur(4px)',
+            boxShadow: `0 0 28px ${currentColor.hex}25`
+          }}
+        >
+          {/* Floating Mini Controls */}
+          <div style={{ position: 'absolute', top: '10px', right: '10px', zIndex: 30, display: 'flex', gap: '6px' }}>
+            <button
+              onClick={handleToggleVoiceInput}
+              className="cyber-btn"
+              style={{
+                padding: '5px 8px',
+                fontSize: '0.68rem',
+                borderColor: isListening ? '#ff007f' : undefined,
+                color: isListening ? '#ff007f' : undefined
+              }}
+              title="Voice Command"
+            >
+              {isListening ? <Mic size={13} /> : <MicOff size={13} />}
+            </button>
+            <button
+              onClick={() => handleToggleOverlayMode(false)}
+              className="cyber-btn"
+              style={{ padding: '5px 9px', fontSize: '0.68rem' }}
+              title="Return to Full Dashboard"
+            >
+              <Maximize2 size={12} /> DASHBOARD
+            </button>
+          </div>
+
+          <div style={{ flex: 1 }}>
+            <AuraFullBodyAvatar
+              colorHex={currentColor.hex}
+              accentHex={currentColor.accent}
+              avatarState={avatarState}
+              danceStyle={danceStyle}
+              audioLevel={audioLevel}
+              musicAudio={musicTelemetry}
+              isWireframe={isWireframe}
+              modelPreset={modelPreset}
+              onSelectModelPreset={setModelPreset}
+              customGlbUrl={customGlbUrl}
+            />
+          </div>
+
+          {subtitle && (
+            <div style={{ margin: '0 12px 8px', background: 'rgba(5, 8, 17, 0.85)', border: `1px solid ${currentColor.hex}55`, borderRadius: '6px', padding: '6px 10px', color: '#ffffff', fontFamily: 'var(--font-rajdhani)', fontSize: '0.85rem', textAlign: 'center' }}>
+              "{subtitle}"
+            </div>
+          )}
+
+          {/* Compact Quick Command Input */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!overlayInput.trim()) return;
+              handleSendMessage(overlayInput);
+              setOverlayInput('');
+            }}
+            style={{ display: 'flex', gap: '6px', padding: '0 12px 12px' }}
+          >
+            <input
+              type="text"
+              value={overlayInput}
+              onChange={(e) => setOverlayInput(e.target.value)}
+              placeholder="Command AURA (e.g. open notepad, volume up)..."
+              style={{
+                flex: 1,
+                background: 'rgba(5, 8, 17, 0.88)',
+                border: `1px solid ${currentColor.hex}44`,
+                borderRadius: '6px',
+                padding: '7px 10px',
+                color: '#ffffff',
+                fontSize: '0.78rem',
+                fontFamily: 'var(--font-mono)',
+                outline: 'none'
+              }}
+            />
+            <button type="submit" className="cyber-btn" style={{ padding: '7px 10px' }} title="Send Command">
+              <Send size={13} />
+            </button>
+          </form>
+        </div>
+
+        {/* Keep Security Guardrail Modal interactive on top of Overlay */}
+        <div onMouseEnter={handleOverlayPointerEnter} onMouseLeave={handleOverlayPointerLeave} style={{ pointerEvents: confirmationRequest ? 'auto' : 'none' }}>
+          <SecurityConfirmationModal
+            isOpen={!!confirmationRequest}
+            step={confirmationRequest?.step}
+            onConfirm={() => {
+              if (confirmationRequest?.onConfirm) confirmationRequest.onConfirm();
+              setConfirmationRequest(null);
+            }}
+            onReject={() => {
+              if (confirmationRequest?.onReject) confirmationRequest.onReject();
+              setConfirmationRequest(null);
+            }}
+            colorHex={currentColor.hex}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ width: '100vw', minHeight: '100vh', display: 'flex', flexDirection: 'column', position: 'relative' }}>
       {/* Background Cyber Grid & Overlay */}
@@ -354,6 +543,8 @@ export default function App() {
         onToggleListen={handleToggleVoiceInput}
         isWakeWordActive={isWakeWordActive}
         onToggleWakeWord={() => setIsWakeWordActive(prev => !prev)}
+        isOverlayMode={isOverlayMode}
+        onToggleOverlayMode={() => handleToggleOverlayMode()}
         colorHex={currentColor.hex}
       />
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Cpu, Radio, Settings, Sliders, Volume2, VolumeX, LayoutGrid, Monitor, MessageSquare, Mic, MicOff, Activity, ShieldCheck, Sparkles } from 'lucide-react';
+import { Cpu, Radio, Settings, Sliders, Volume2, VolumeX, LayoutGrid, Monitor, MessageSquare, Mic, MicOff, Activity, ShieldCheck, Sparkles, Layers, Minus, Square, X } from 'lucide-react';
 import { audioSynth } from '../services/AudioSynth';
 
 export default function HUDHeader({ 
@@ -15,8 +15,11 @@ export default function HUDHeader({
   onToggleListen,
   isWakeWordActive = true,
   onToggleWakeWord,
+  isOverlayMode = false,
+  onToggleOverlayMode,
   colorHex = '#00f0ff'
 }) {
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.auraDesktop?.isDesktop);
   const [timeStr, setTimeStr] = useState('');
   const [fps, setFps] = useState(60);
   const [cpuPercent, setCpuPercent] = useState(12.4);
@@ -77,7 +80,7 @@ export default function HUDHeader({
   };
 
   return (
-    <header className="cyber-glass hud-header-sticky" style={{ borderBottom: `1px solid ${colorHex}33` }}>
+    <header className="cyber-glass hud-header-sticky hud-drag-region" style={{ borderBottom: `1px solid ${colorHex}33` }}>
       <div className="hud-corner-tl" />
       <div className="hud-corner-br" />
 
@@ -124,7 +127,7 @@ export default function HUDHeader({
       </div>
 
       {/* Center: View Switcher */}
-      <div style={{ display: 'flex', background: 'rgba(5, 8, 17, 0.75)', border: `1px solid ${colorHex}25`, borderRadius: '8px', padding: '3px', gap: '2px' }}>
+      <div className="hud-no-drag" style={{ display: 'flex', background: 'rgba(5, 8, 17, 0.75)', border: `1px solid ${colorHex}25`, borderRadius: '8px', padding: '3px', gap: '2px' }}>
         {[
           { id: 'split', label: 'DASHBOARD', icon: LayoutGrid },
           { id: 'stage', label: '3D STAGE', icon: Monitor },
@@ -165,7 +168,25 @@ export default function HUDHeader({
       </div>
 
       {/* Right: Quick Action Controls & Clock */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div className="hud-no-drag" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        {/* Hologram Overlay Mode */}
+        <button
+          onClick={() => {
+            audioSynth.playClickSound();
+            onToggleOverlayMode && onToggleOverlayMode();
+          }}
+          className="cyber-btn"
+          style={{
+            padding: '5px 9px',
+            fontSize: '0.72rem',
+            background: isOverlayMode ? `${colorHex}28` : undefined,
+            borderColor: isOverlayMode ? colorHex : undefined,
+            color: isOverlayMode ? colorHex : undefined
+          }}
+          title="Toggle Floating Transparent Desktop Hologram Mode"
+        >
+          <Layers size={13} /> HOLOGRAM
+        </button>
         {/* Voice Mic Toggle */}
         <button
           onClick={() => {
@@ -249,6 +270,36 @@ export default function HUDHeader({
         <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem', color: colorHex, paddingLeft: '4px', letterSpacing: '1px' }}>
           {timeStr}
         </div>
+
+        {/* Desktop Frameless Window Controls */}
+        {isDesktop && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '8px', borderLeft: '1px solid rgba(255,255,255,0.12)' }}>
+            <button
+              onClick={() => window.auraDesktop.windowControl('minimize')}
+              className="cyber-btn"
+              style={{ padding: '4px 6px' }}
+              title="Minimize"
+            >
+              <Minus size={12} />
+            </button>
+            <button
+              onClick={() => window.auraDesktop.windowControl('maximize')}
+              className="cyber-btn"
+              style={{ padding: '4px 6px' }}
+              title="Maximize / Restore"
+            >
+              <Square size={11} />
+            </button>
+            <button
+              onClick={() => window.auraDesktop.windowControl('close')}
+              className="cyber-btn"
+              style={{ padding: '4px 6px', borderColor: 'rgba(255,0,60,0.45)', color: '#ff4d6d' }}
+              title="Close Window"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

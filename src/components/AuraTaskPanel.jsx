@@ -1,5 +1,5 @@
 import React, { useRef, useEffect } from 'react';
-import { Play, Square, AlertTriangle, CheckCircle, Clock, Terminal, Activity, FileText, Cpu, Music } from 'lucide-react';
+import { Play, Square, AlertTriangle, CheckCircle, Clock, Terminal, Activity, FileText, Cpu, Music, Monitor, Camera, Volume2, AppWindow } from 'lucide-react';
 
 export default function AuraTaskPanel({
   agentState = 'IDLE',
@@ -85,8 +85,8 @@ export default function AuraTaskPanel({
                 {s.description}
               </span>
               {s.requiresConfirmation && (
-                <span style={{ fontSize: '0.65rem', color: '#ffaa00', border: '1px solid #ffaa00', padding: '1px 4px', borderRadius: '3px' }}>
-                  SECURITY CHECK
+                <span style={{ fontSize: '0.65rem', color: s.tier >= 3 ? '#ff003c' : '#ffaa00', border: `1px solid ${s.tier >= 3 ? '#ff003c' : '#ffaa00'}`, padding: '1px 4px', borderRadius: '3px' }}>
+                  TIER {s.tier || 2} CHECK
                 </span>
               )}
             </div>
@@ -110,30 +110,37 @@ export default function AuraTaskPanel({
           <button 
             className="cyber-btn"
             style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
+            onClick={() => onQuickTask && onQuickTask('List open windows')}
+          >
+            <Monitor size={13} color="#00f0ff" /> LIST WINDOWS
+          </button>
+          <button 
+            className="cyber-btn"
+            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
+            onClick={() => onQuickTask && onQuickTask('Open notepad')}
+          >
+            <AppWindow size={13} color="#38bdf8" /> LAUNCH APP
+          </button>
+          <button 
+            className="cyber-btn"
+            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
+            onClick={() => onQuickTask && onQuickTask('Take a screenshot')}
+          >
+            <Camera size={13} color="#a855f7" /> SCREENSHOT
+          </button>
+          <button 
+            className="cyber-btn"
+            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
+            onClick={() => onQuickTask && onQuickTask('Volume up')}
+          >
+            <Volume2 size={13} color="#00ff88" /> VOLUME UP
+          </button>
+          <button 
+            className="cyber-btn"
+            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
             onClick={() => onQuickTask && onQuickTask('Synthesize Python code script')}
           >
             <Terminal size={13} color="#38bdf8" /> GENERATE SCRIPT
-          </button>
-          <button 
-            className="cyber-btn"
-            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
-            onClick={() => onQuickTask && onQuickTask('Summarize system telemetry document')}
-          >
-            <FileText size={13} color="#a855f7" /> SUMMARIZE DOCS
-          </button>
-          <button 
-            className="cyber-btn"
-            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
-            onClick={() => onQuickTask && onQuickTask('Open approved browser docs portal')}
-          >
-            <Activity size={13} color="#00ff88" /> BROWSER AUTOMATION
-          </button>
-          <button 
-            className="cyber-btn"
-            style={{ fontSize: '0.72rem', padding: '6px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
-            onClick={() => onQuickTask && onQuickTask('Perform Hip-Hop dance routine to the cyber beat')}
-          >
-            <Music size={13} color="var(--theme-pink)" /> DANCE: HIP-HOP
           </button>
           <button 
             className="cyber-btn"

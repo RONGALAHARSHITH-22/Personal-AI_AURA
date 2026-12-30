@@ -1,3 +1,5 @@
+import { llmService } from './LLMService';
+
 // AURA Autonomous Tool-Based AI Agent (JARVIS Architecture)
 class AIAgentService {
   constructor() {
@@ -129,12 +131,30 @@ class AIAgentService {
     }
   }
 
+  async _getAuthHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    if (typeof window !== 'undefined' && window.auraDesktop?.getSessionToken) {
+      try {
+        const token = await window.auraDesktop.getSessionToken();
+        if (token) headers['X-AURA-Token'] = token;
+      } catch (_e) {}
+    }
+    return headers;
+  }
+
   async generatePlan(task) {
     try {
+      const headers = await this._getAuthHeaders();
       const res = await fetch('/api/agent/plan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task })
+        headers,
+        body: JSON.stringify({
+          task,
+          provider: llmService.provider || 'builtin',
+          apiKey: llmService.apiKey || undefined,
+          model: llmService.modelName || undefined,
+          ollamaUrl: llmService.ollamaUrl || undefined
+        })
       });
       if (res.ok) {
         return await res.json();
@@ -205,9 +225,10 @@ class AIAgentService {
   async executeStep(step) {
     // Try FastAPI endpoint
     try {
+      const headers = await this._getAuthHeaders();
       const res = await fetch('/api/agent/execute-step', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ step, confirmed: true })
       });
       if (res.ok) {

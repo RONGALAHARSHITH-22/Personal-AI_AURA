@@ -47,6 +47,20 @@ html, body {
   user-select: none;
 }
 
+html.aura-overlay-mode,
+body.aura-overlay-mode {
+  background-color: transparent !important;
+  overflow: hidden;
+}
+
+.hud-drag-region {
+  -webkit-app-region: drag;
+}
+
+.hud-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 #root {
   width: 100%;
   min-height: 100vh;
