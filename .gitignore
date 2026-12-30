@@ -6,6 +6,8 @@ dist-ssr/
 
 # Python virtual environment & cache
 backend/.venv/
+backend/__pycache__/
+backend/data/
 .venv/
 venv/
 ENV/
@@ -14,6 +16,12 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+
+# Databases & Artifacts
+*.db
+*.db-wal
+*.db-shm
+artifacts/
 
 # Logs
 logs

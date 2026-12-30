@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, Menu, Tray, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, Menu, Tray, nativeImage } = require('electron');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -14,7 +14,8 @@ const DIST_INDEX = path.join(ROOT_DIR, 'dist', 'index.html');
 let mainWindow = null;
 let tray = null;
 let backendProc = null;
-let isOverlayMode = false;
+let watchdogTimer = null;
+let isQuitting = false;
 const sessionToken = crypto.randomBytes(24).toString('hex');
 
 function findPythonExecutable() {
@@ -34,7 +35,7 @@ function findPythonExecutable() {
 function checkBackendHealth() {
   return new Promise((resolve) => {
     const req = http.get(
-      { host: BACKEND_HOST, port: BACKEND_PORT, path: '/api/health', timeout: 800 },
+      { host: BACKEND_HOST, port: BACKEND_PORT, path: '/api/health', timeout: 1000 },
       (res) => {
         res.resume();
         resolve(res.statusCode === 200);
@@ -49,12 +50,11 @@ function checkBackendHealth() {
 }
 
 async function ensureBackendRunning() {
-  const alreadyUp = await checkBackendHealth();
-  if (alreadyUp) return;
+  if (await checkBackendHealth()) return true;
 
   const pythonExe = findPythonExecutable();
   const backendMain = path.join(ROOT_DIR, 'backend', 'main.py');
-  if (!fs.existsSync(backendMain)) return;
+  if (!fs.existsSync(backendMain)) return false;
 
   backendProc = spawn(
     pythonExe,
@@ -69,32 +69,30 @@ async function ensureBackendRunning() {
 
   backendProc.on('exit', () => {
     backendProc = null;
+    if (!isQuitting) {
+      // Self-healing: attempt automatic restart if backend exited unexpectedly
+      setTimeout(() => {
+        if (!isQuitting) ensureBackendRunning();
+      }, 2000);
+    }
   });
 
   for (let i = 0; i < 25; i++) {
-    if (await checkBackendHealth()) break;
+    if (await checkBackendHealth()) return true;
     await new Promise((r) => setTimeout(r, 250));
   }
+  return false;
 }
 
-function setOverlayState(enabled) {
-  isOverlayMode = Boolean(enabled);
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-
-  if (isOverlayMode) {
-    const { width, height } = screen.getPrimaryDisplay().workAreaSize;
-    mainWindow.setAlwaysOnTop(true, 'screen-saver');
-    mainWindow.setResizable(false);
-    mainWindow.setBounds({ x: 0, y: 0, width, height });
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
-  } else {
-    mainWindow.setIgnoreMouseEvents(false);
-    mainWindow.setAlwaysOnTop(false);
-    mainWindow.setResizable(true);
-    mainWindow.setSize(1360, 860);
-    mainWindow.center();
-  }
-  mainWindow.webContents.send('aura:overlay-changed', isOverlayMode);
+function startHealthWatchdog() {
+  if (watchdogTimer) clearInterval(watchdogTimer);
+  watchdogTimer = setInterval(async () => {
+    if (isQuitting) return;
+    const healthy = await checkBackendHealth();
+    if (!healthy && !backendProc) {
+      await ensureBackendRunning();
+    }
+  }, 15000);
 }
 
 function createTray() {
@@ -105,52 +103,42 @@ function createTray() {
   }
 
   tray = new Tray(icon);
-  tray.setToolTip('AURA JARVIS Holographic Companion');
-
-  const buildMenu = () =>
+  tray.setToolTip('AURA — Personal AI Assistant');
+  tray.setContextMenu(
     Menu.buildFromTemplate([
       {
-        label: 'Summon / Focus AURA (Ctrl+Shift+A)',
+        label: 'Show / Hide AURA (Ctrl+Shift+A)',
         click: () => {
           if (!mainWindow) return;
-          mainWindow.show();
-          mainWindow.focus();
+          if (mainWindow.isVisible()) mainWindow.hide();
+          else {
+            mainWindow.show();
+            mainWindow.focus();
+          }
         },
       },
-      {
-        label: isOverlayMode ? 'Switch to Full Dashboard' : 'Switch to Hologram Overlay',
-        click: () => setOverlayState(!isOverlayMode),
-      },
       { type: 'separator' },
-      {
-        label: 'Quit AURA',
-        click: () => app.quit(),
-      },
-    ]);
-
-  tray.setContextMenu(buildMenu());
+      { label: 'Quit AURA', click: () => app.quit() },
+    ])
+  );
   tray.on('click', () => {
     if (!mainWindow) return;
-    if (mainWindow.isVisible()) {
-      mainWindow.focus();
-    } else {
-      mainWindow.show();
-    }
+    mainWindow.show();
+    mainWindow.focus();
   });
 }
 
 async function createWindow() {
   await ensureBackendRunning();
+  startHealthWatchdog();
 
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 960,
-    minHeight: 640,
+    width: 1120,
+    height: 760,
+    minWidth: 780,
+    minHeight: 560,
     frame: false,
-    transparent: true,
-    backgroundColor: '#00000000',
-    hasShadow: false,
+    backgroundColor: '#0f1115',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -171,16 +159,8 @@ async function createWindow() {
 }
 
 ipcMain.handle('aura:get-session-token', () => (backendProc ? sessionToken : ''));
-
-ipcMain.handle('aura:set-overlay-mode', (_event, enabled) => {
-  setOverlayState(enabled);
-  return isOverlayMode;
-});
-
-ipcMain.on('aura:set-ignore-mouse', (_event, ignore) => {
-  if (!mainWindow || mainWindow.isDestroyed() || !isOverlayMode) return;
-  mainWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
-});
+ipcMain.handle('aura:set-overlay-mode', () => false);
+ipcMain.on('aura:set-ignore-mouse', () => {});
 
 ipcMain.on('aura:window-control', (_event, action) => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -208,6 +188,8 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
+  if (watchdogTimer) clearInterval(watchdogTimer);
   globalShortcut.unregisterAll();
   if (backendProc) {
     try {

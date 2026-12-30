@@ -1,758 +1,404 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Mic, MicOff, Send, Maximize2 } from 'lucide-react';
-import AuraFullBodyAvatar from './components/AuraFullBodyAvatar';
-import HUDHeader from './components/HUDHeader';
-import AuraTaskPanel from './components/AuraTaskPanel';
-import AuraMusicDeck from './components/AuraMusicDeck';
-import ChatPanel from './components/ChatPanel';
-import LLMConfigModal from './components/LLMConfigModal';
-import HologramControlsModal from './components/HologramControlsModal';
-import SecurityConfirmationModal from './components/SecurityConfirmationModal';
-
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Home,
+  MessageSquare,
+  CheckSquare,
+  Monitor,
+  Brain,
+  Settings,
+  Sun,
+  Moon,
+  Minus,
+  Square,
+  X,
+} from 'lucide-react';
+import { auraApi } from './services/AuraApi';
 import { speechService } from './services/SpeechService';
-import { audioSynth } from './services/AudioSynth';
-import { musicService } from './services/MusicService';
-import { aiAgentService } from './services/AIAgentService';
-import { llmService } from './services/LLMService';
-import confetti from 'canvas-confetti';
+import { taskRunner } from './services/TaskRunner';
 
-const COLOR_THEMES = [
-  { id: 'cyan', name: 'AURA Quantum Cyan', hex: '#00f0ff', accent: '#0077ff' },
-  { id: 'blue', name: 'JARVIS Deep Cobalt', hex: '#38bdf8', accent: '#1d4ed8' },
-  { id: 'violet', name: 'Celestial Violet', hex: '#a855f7', accent: '#6b21a8' },
-  { id: 'crimson', name: 'Mark-L Crimson', hex: '#ff003c', accent: '#990000' },
-  { id: 'emerald', name: 'Tesseract Emerald', hex: '#00ff88', accent: '#047857' },
-  { id: 'gold', name: 'Stark Arc Gold', hex: '#ffaa00', accent: '#b45309' }
+import HomePage from './pages/HomePage';
+import ConversationsPage from './pages/ConversationsPage';
+import TasksPage from './pages/TasksPage';
+import DeviceControlPage from './pages/DeviceControlPage';
+import MemoryPage from './pages/MemoryPage';
+import SettingsPage from './pages/SettingsPage';
+import ApprovalDialog from './components/ApprovalDialog';
+
+const DEFAULT_SETTINGS = {
+  theme: 'dark',
+  voiceEnabled: true,
+  voiceName: '',
+  voiceRate: 1.0,
+  voiceVolume: 1.0,
+  voicePitch: 1.0,
+  continuousConversation: true,
+  wakeWordEnabled: false,
+  memoryEnabled: true,
+  provider: 'builtin',
+  model: 'aura-local',
+  fallbackProvider: 'builtin',
+  fallbackModel: 'aura-local',
+  ollamaUrl: 'http://localhost:11434',
+};
+
+const NAV_ITEMS = [
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'conversations', label: 'Conversations', icon: MessageSquare },
+  { id: 'tasks', label: 'Tasks', icon: CheckSquare },
+  { id: 'device', label: 'Device Control', icon: Monitor },
+  { id: 'memory', label: 'Memory', icon: Brain },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 export default function App() {
-  const [messages, setMessages] = useState([
-    {
-      sender: 'aura',
-      text: `Good day, Sir! I am **AURA**—your futuristic 3D Anime Holographic Companion & JARVIS Assistant.\n\nMy 3D anime avatar, real-time vocal engine, autonomous task protocols, and cyber synth choreography are online and calibrated. You can command me to switch models, change holographic color matrices, dance to cyber beats, execute system diagnostics, or toggle wireframe mode!`
+  const [page, setPage] = useState('home');
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [apiKey, setApiKey] = useState(() => {
+    try {
+      return localStorage.getItem('aura_api_key') || '';
+    } catch (_e) {
+      return '';
     }
-  ]);
+  });
 
-  const [isThinking, setIsThinking] = useState(false);
-  const [modelPreset, setModelPreset] = useState('anime_3d');
-  const [currentColor, setCurrentColor] = useState(COLOR_THEMES[0]);
-  const [isWireframe, setIsWireframe] = useState(false);
-  const [customGlbUrl, setCustomGlbUrl] = useState(null);
-  const [audioLevel, setAudioLevel] = useState(0);
-  const [musicTelemetry, setMusicTelemetry] = useState({ level: 0, bass: 0, mid: 0, treble: 0 });
-  const [isHumActive, setIsHumActive] = useState(false);
+  const [conversationId, setConversationId] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [backendOnline, setBackendOnline] = useState(true);
 
-  // Avatar States: 'idle' | 'listening' | 'thinking' | 'talking' | 'celebrating' | 'dancing'
-  const [avatarState, setAvatarState] = useState('idle');
-  // Dance Style: 'hip_hop' | 'freestyle' | 'cinematic'
-  const [danceStyle, setDanceStyle] = useState('hip_hop');
-
-  // Subtitles
-  const [subtitle, setSubtitle] = useState('');
-
-  // Agent States
-  const [agentState, setAgentState] = useState(aiAgentService.state);
-  const [agentProgress, setAgentProgress] = useState(0);
-  const [currentPlan, setCurrentPlan] = useState(null);
-  const [executionLogs, setExecutionLogs] = useState([]);
-  const [confirmationRequest, setConfirmationRequest] = useState(null);
-
-  // View Mode: 'split' | 'stage' | 'tasks' | 'chat'
-  const [viewMode, setViewMode] = useState('split');
-  const [isOverlayMode, setIsOverlayMode] = useState(false);
-  const [overlayInput, setOverlayInput] = useState('');
   const [isListening, setIsListening] = useState(false);
-  const [isWakeWordActive, setIsWakeWordActive] = useState(true);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
+  const [isExecuting, setIsExecuting] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
 
-  // Modals
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
+  const [activeTask, setActiveTask] = useState(null);
+  const [approvalRequest, setApprovalRequest] = useState(null);
 
-  // Initialize Speech and Audio listeners
+  const messagesRef = useRef(messages);
+  const convIdRef = useRef(conversationId);
+  const settingsRef = useRef(settings);
+  const apiKeyRef = useRef(apiKey);
+
+  messagesRef.current = messages;
+  convIdRef.current = conversationId;
+  settingsRef.current = settings;
+  apiKeyRef.current = apiKey;
+
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.auraDesktop?.isDesktop);
+
+  // Derived assistant status
+  const assistantState = isExecuting
+    ? 'executing'
+    : isThinking
+    ? 'thinking'
+    : isSpeaking
+    ? 'speaking'
+    : isListening
+    ? 'listening'
+    : 'idle';
+
+  // Apply theme
   useEffect(() => {
-    speechService.onSpeakingStateChange = (speaking) => {
-      if (speaking) {
-        setAvatarState('talking');
-      } else if (musicService.isPlaying) {
-        setAvatarState('dancing');
-      } else {
-        setAvatarState('idle');
-      }
+    document.documentElement.setAttribute('data-theme', settings.theme || 'dark');
+  }, [settings.theme]);
+
+  // Apply speech settings
+  useEffect(() => {
+    speechService.applyConfig(settings);
+  }, [settings]);
+
+  // Load persisted settings from backend + periodic health check
+  useEffect(() => {
+    auraApi
+      .getSettings()
+      .then((d) => {
+        if (d.settings) setSettings((prev) => ({ ...prev, ...d.settings }));
+        setBackendOnline(true);
+      })
+      .catch(() => setBackendOnline(false));
+
+    const timer = setInterval(() => {
+      auraApi
+        .health()
+        .then(() => setBackendOnline(true))
+        .catch(() => setBackendOnline(false));
+    }, 10000);
+
+    return () => clearInterval(timer);
+  }, []);
+
+  // Wire voice engine & task runner callbacks
+  useEffect(() => {
+    speechService.onListeningChange = (val) => setIsListening(val);
+    speechService.onSpeakingChange = (val) => setIsSpeaking(val);
+    speechService.onInterimTranscript = (txt) => setInterimTranscript(txt);
+    speechService.onWakeWord = () => {
+      speechService.speak("Yes? I'm listening.");
+    };
+    speechService.onFinalTranscript = (text) => {
+      setInterimTranscript('');
+      handleSendMessage(text);
     };
 
-    speechService.onSubtitleCallback = (text) => {
-      setSubtitle(text);
+    taskRunner.onTaskUpdate = (task) => {
+      setActiveTask(task);
+      setIsExecuting(task.status === 'running' || task.status === 'waiting_approval');
     };
-
-    speechService.onListeningChange = (listening) => {
-      setIsListening(listening);
-      if (listening) {
-        setAvatarState('listening');
-      } else if (!speechService.isSpeaking && !musicService.isPlaying) {
-        setAvatarState('idle');
-      }
-    };
-
-    speechService.onWakeWordTriggered = (phrase) => {
-      audioSynth.playNotificationChime();
-      setAvatarState('listening');
-      speechService.speak('At your service, Sir.');
-    };
-
-    aiAgentService.onStateChange = (st) => setAgentState(st);
-    aiAgentService.onProgressChange = (p) => setAgentProgress(p);
-    aiAgentService.onLogsChange = (l) => setExecutionLogs(l);
-    aiAgentService.onRequireConfirmation = (req) => setConfirmationRequest(req);
-
-    let animId;
-    const updateAudio = () => {
-      let level = audioSynth.getAudioLevel();
-      if (speechService.isSpeaking) {
-        level = Math.max(level, 0.4 + Math.sin(Date.now() * 0.02) * 0.35);
-      }
-      setAudioLevel(level);
-
-      if (musicService.isPlaying) {
-        setMusicTelemetry(musicService.getAudioTelemetry());
-      } else {
-        setMusicTelemetry({ level: 0, bass: 0, mid: 0, treble: 0 });
-      }
-
-      animId = requestAnimationFrame(updateAudio);
-    };
-    updateAudio();
+    taskRunner.onRequireApproval = (req) => setApprovalRequest(req);
 
     return () => {
-      cancelAnimationFrame(animId);
       speechService.stopListening();
       speechService.stopSpeaking();
-      musicService.stop();
     };
   }, []);
 
-  // Sync transparent hologram overlay mode with CSS & Electron shell
-  useEffect(() => {
-    document.documentElement.classList.toggle('aura-overlay-mode', isOverlayMode);
-    document.body.classList.toggle('aura-overlay-mode', isOverlayMode);
-  }, [isOverlayMode]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.auraDesktop?.onOverlayModeChanged) return;
-    return window.auraDesktop.onOverlayModeChanged((enabled) => {
-      setIsOverlayMode(Boolean(enabled));
-    });
-  }, []);
-
-  const handleToggleOverlayMode = async (targetState) => {
-    const next = typeof targetState === 'boolean' ? targetState : !isOverlayMode;
-    setIsOverlayMode(next);
-    if (typeof window !== 'undefined' && window.auraDesktop?.setOverlayMode) {
-      await window.auraDesktop.setOverlayMode(next);
-    }
+  const appendAssistantReply = (text) => {
+    setMessages((prev) => [...prev, { id: `a_${Date.now()}`, role: 'assistant', content: text }]);
+    speechService.speak(text);
   };
 
-  const handleOverlayPointerEnter = () => {
-    if (isOverlayMode && typeof window !== 'undefined' && window.auraDesktop?.setIgnoreMouseEvents) {
-      window.auraDesktop.setIgnoreMouseEvents(false);
-    }
-  };
+  const handleSendMessage = async (text) => {
+    const clean = text.trim();
+    if (!clean) return;
 
-  const handleOverlayPointerLeave = () => {
-    if (isOverlayMode && typeof window !== 'undefined' && window.auraDesktop?.setIgnoreMouseEvents) {
-      window.auraDesktop.setIgnoreMouseEvents(true);
-    }
-  };
-
-  // Handle User Message from Chat or Voice with direct command execution
-  const handleSendMessage = async (userText) => {
-    if (!userText.trim()) return;
-
-    setMessages(prev => [...prev, { sender: 'user', text: userText }]);
+    const userMsg = { id: `u_${Date.now()}`, role: 'user', content: clean };
+    const nextHistory = [...messagesRef.current, userMsg];
+    setMessages(nextHistory);
     setIsThinking(true);
-    setAvatarState('thinking');
 
-    const lower = userText.toLowerCase().trim();
-    let actionExecuted = false;
-    let customAuraReply = '';
-
-    // 1. Model Preset Switching
-    if (lower.includes('anime') || lower.includes('waifu') || lower.includes('girl model') || lower.includes('companion model')) {
-      setModelPreset('anime_3d');
-      setAvatarState('celebrating');
-      customAuraReply = "Affirmative, Sir! Engaging **3D Anime Companion avatar matrix**. Dynamic hair physics, expressive eye-blink kinematics, and cute cyber mascot companion are online.";
-      actionExecuted = true;
-    } else if (lower.includes('turntable') || lower.includes('360 showcase') || lower.includes('turntable model')) {
-      setModelPreset('turntable_3d');
-      setAvatarState('talking');
-      customAuraReply = "Switching to **360° Holographic Turntable Showcase matrix**. Audio-reactive spatial projection active.";
-      actionExecuted = true;
-    }
-
-    // 2. Color Theme Switching
-    if (lower.includes('cyan') || (lower.includes('color') && lower.includes('default'))) {
-      const th = COLOR_THEMES.find(c => c.id === 'cyan');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic emitter recalibrated to **AURA Quantum Cyan**."; actionExecuted = true; }
-    } else if (lower.includes('crimson') || lower.includes('red theme') || lower.includes('red color') || lower.includes('mark-l') || lower.includes('mark l') || lower.includes('red')) {
-      const th = COLOR_THEMES.find(c => c.id === 'crimson');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic emitter shifted to **Mark-L Crimson**."; actionExecuted = true; }
-    } else if (lower.includes('emerald') || lower.includes('green theme') || lower.includes('green color') || lower.includes('tesseract') || lower.includes('green')) {
-      const th = COLOR_THEMES.find(c => c.id === 'emerald');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic emitter frequency shifted to **Tesseract Emerald**."; actionExecuted = true; }
-    } else if (lower.includes('gold') || lower.includes('yellow theme') || lower.includes('yellow color') || lower.includes('stark arc') || lower.includes('yellow') || lower.includes('orange')) {
-      const th = COLOR_THEMES.find(c => c.id === 'gold');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic emitter tuned to **Stark Arc Gold**."; actionExecuted = true; }
-    } else if (lower.includes('violet') || lower.includes('purple') || lower.includes('celestial')) {
-      const th = COLOR_THEMES.find(c => c.id === 'violet');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic optical matrix shifted to **Celestial Violet**."; actionExecuted = true; }
-    } else if (lower.includes('blue') || lower.includes('cobalt')) {
-      const th = COLOR_THEMES.find(c => c.id === 'blue');
-      if (th) { setCurrentColor(th); customAuraReply += (customAuraReply ? "\n\n" : "") + "Holographic matrix recalibrated to **JARVIS Deep Cobalt**."; actionExecuted = true; }
-    }
-
-    // 3. Wireframe Matrix Toggle
-    if (lower.includes('wireframe') || lower.includes('mesh mode') || lower.includes('wire frame') || lower.includes('wireframe matrix')) {
-      setIsWireframe(prev => {
-        const next = !prev;
-        customAuraReply += (customAuraReply ? "\n\n" : "") + (next ? "Wireframe polygonal mesh matrix **ENGAGED**." : "Wireframe matrix disabled. Restoring **SOLID HOLOGRAPHIC SURFACE**.");
-        return next;
-      });
-      actionExecuted = true;
-    }
-
-    // 4. Music & Dance Control
-    if (lower.includes('stop dancing') || lower.includes('stop music') || lower.includes('stop beat') || lower === 'stop' || lower.includes('pause music') || lower.includes('be quiet') || lower.includes('silence') || lower.includes('shut up')) {
-      musicService.stop();
-      speechService.stopSpeaking();
-      setAvatarState('idle');
-      customAuraReply = "Stopping all cyber beat audio playback and returning 3D avatar to **STANDBY IDLE** mode, Sir.";
-      actionExecuted = true;
-    } else if (lower.includes('dance') || lower.includes('groove') || lower.includes('beat') || lower.includes('play music')) {
-      let targetStyle = 'hip_hop';
-      if (lower.includes('freestyle') || lower.includes('spin')) targetStyle = 'freestyle';
-      if (lower.includes('cinematic') || lower.includes('ballet') || lower.includes('graceful')) targetStyle = 'cinematic';
-      
-      setDanceStyle(targetStyle);
-      musicService.setDanceStyle(targetStyle);
-      const beatName = targetStyle === 'hip_hop' ? 'cyber_house' : targetStyle === 'cinematic' ? 'cinematic_pulse' : 'lofi_chill';
-      musicService.playPresetBeat(beatName);
-      setAvatarState('dancing');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + `Engaging full-body 3D **${targetStyle.toUpperCase().replace('_', '-')}** choreography synchronized with the audio spectrum!`;
-      actionExecuted = true;
-    }
-
-    // 5. Celebration
-    if (lower.includes('celebrate') || lower.includes('victory') || lower.includes('won') || lower.includes('congrat') || lower.includes('party')) {
-      confetti({ particleCount: 110, spread: 85, origin: { y: 0.6 } });
-      setAvatarState('celebrating');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Mission success confirmed! Holographic particle fireworks deployed in celebration, Sir!";
-      actionExecuted = true;
-    }
-
-    // 6. View Mode & Hologram Overlay Switching
-    if (lower.includes('hologram mode') || lower.includes('overlay mode') || lower.includes('floating mode') || lower.includes('desktop hologram')) {
-      handleToggleOverlayMode(true);
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Deploying **Floating Desktop Hologram Overlay**, Sir. I am now anchored directly over your workspace.";
-      actionExecuted = true;
-    } else if (lower.includes('exit overlay') || lower.includes('full app') || lower.includes('normal mode')) {
-      handleToggleOverlayMode(false);
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Restoring **Full JARVIS Command Dashboard**.";
-      actionExecuted = true;
-    } else if (lower.includes('stage view') || lower.includes('3d stage') || lower.includes('fullscreen 3d')) {
-      setViewMode('stage');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Switching display interface to **3D STAGE FOCUS** view.";
-      actionExecuted = true;
-    } else if (lower.includes('task view') || lower.includes('agent tasks') || lower.includes('protocols view')) {
-      setViewMode('tasks');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Switching to **AUTONOMOUS AGENT TASK PROTOCOLS** view.";
-      actionExecuted = true;
-    } else if (lower.includes('dashboard') || lower.includes('split view')) {
-      setViewMode('split');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Reverting HUD layout to **MAIN SPLIT DASHBOARD**.";
-      actionExecuted = true;
-    } else if (lower.includes('chat view')) {
-      setViewMode('chat');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Expanding **NEURAL DIALOGUE STREAM** view.";
-      actionExecuted = true;
-    }
-
-    // 7. Holographic Hum
-    if (lower.includes('turn on hum') || lower.includes('enable hum') || lower.includes('start hum')) {
-      audioSynth.toggleHologramHum(true);
-      setIsHumActive(true);
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Holographic sub-bass ambient hum activated.";
-      actionExecuted = true;
-    } else if (lower.includes('turn off hum') || lower.includes('mute hum') || lower.includes('disable hum')) {
-      audioSynth.toggleHologramHum(false);
-      setIsHumActive(false);
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Holographic ambient hum silenced.";
-      actionExecuted = true;
-    }
-
-    // 8. Agent Task & Device Control Protocols
-    const isDeviceControlIntent =
-      /^(open|launch|close|kill|focus|minimize|switch to|run command|powershell|exec)\s+/.test(lower) ||
-      lower.includes('list window') ||
-      lower.includes('open windows') ||
-      lower.includes('running windows') ||
-      lower.includes('volume up') ||
-      lower.includes('volume down') ||
-      lower.includes('mute') ||
-      lower.includes('unmute') ||
-      lower.includes('play pause') ||
-      lower.includes('next track') ||
-      lower.includes('previous track') ||
-      lower.includes('screenshot') ||
-      lower.includes('capture screen') ||
-      lower.includes('clipboard') ||
-      lower.includes('lock screen') ||
-      lower.includes('lock pc') ||
-      lower.includes('list files');
-
-    if (isDeviceControlIntent) {
-      handleLaunchAgentTask(userText);
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + `Initiating JARVIS device-control protocol for **"${userText}"**, Sir.`;
-      actionExecuted = true;
-    } else if (lower.includes('diagnos') || lower.includes('system health') || lower.includes('run diagnostics')) {
-      handleLaunchAgentTask('Run full system telemetry diagnostics');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Autonomous diagnostic protocol initiated. Inspecting CPU, memory, and WebGL telemetry pipelines.";
-      actionExecuted = true;
-    } else if (lower.includes('generate script') || lower.includes('write code') || lower.includes('create script')) {
-      handleLaunchAgentTask('Synthesize Python code script');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Code generation protocol launched. Neural workspace is synthesizing verified script architecture.";
-      actionExecuted = true;
-    } else if (lower.includes('summarize docs') || lower.includes('summarize document')) {
-      handleLaunchAgentTask('Summarize system telemetry document');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Document summarization pipeline engaged. Extracting semantic highlights.";
-      actionExecuted = true;
-    } else if (lower.includes('browser automation') || lower.includes('open browser') || lower.includes('open docs')) {
-      handleLaunchAgentTask('Open approved browser docs portal');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Launching browser automation sequence.";
-      actionExecuted = true;
-    } else if (lower.includes('create report') || lower.includes('mission briefing')) {
-      handleLaunchAgentTask('Create mission briefing report file');
-      customAuraReply = (customAuraReply ? customAuraReply + "\n\n" : "") + "Compiling mission briefing report.";
-      actionExecuted = true;
-    }
-
-    // If a direct command was fulfilled, respond and speak immediately
-    if (actionExecuted && customAuraReply) {
-      setIsThinking(false);
-      setMessages(prev => [...prev, { sender: 'aura', text: customAuraReply }]);
-      speechService.speak(customAuraReply);
-      return;
-    }
-
-    // Otherwise, generate conversational AI response
     try {
-      let replyText = '';
-      try {
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: [...messages, { role: 'user', content: userText }].map(m => ({
-              role: m.sender === 'user' ? 'user' : 'assistant',
-              content: m.text
-            })),
-            provider: llmService.provider || 'builtin'
-          })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          replyText = data.content;
-          if (data.avatarState) setAvatarState(data.avatarState);
-          if (data.danceStyle) setDanceStyle(data.danceStyle);
-        }
-      } catch (backendErr) {
-        // Fallback to client LLM service
-        const clientRes = await llmService.generateResponse(userText, messages);
-        replyText = clientRes.text;
+      const s = settingsRef.current;
+      const res = await auraApi.chat({
+        conversationId: convIdRef.current,
+        messages: nextHistory.slice(-12).map((m) => ({ role: m.role, content: m.content })),
+        provider: s.provider,
+        apiKey: apiKeyRef.current || undefined,
+        model: s.model,
+        fallbackProvider: s.fallbackProvider,
+        fallbackModel: s.fallbackModel,
+        ollamaUrl: s.ollamaUrl,
+      });
+
+      setBackendOnline(true);
+      if (res.conversationId) setConversationId(res.conversationId);
+      setIsThinking(false);
+
+      if ((res.mode === 'tool' || res.mode === 'task') && Array.isArray(res.steps) && res.steps.length > 0) {
+        const outcome = await taskRunner.runSteps(clean, res.steps, 'router');
+        appendAssistantReply(outcome.spoken || res.content);
+      } else {
+        appendAssistantReply(res.content);
       }
-
+    } catch (_err) {
+      setBackendOnline(false);
       setIsThinking(false);
-      setMessages(prev => [...prev, { sender: 'aura', text: replyText }]);
-      speechService.speak(replyText);
-
-    } catch (e) {
-      setIsThinking(false);
-      setAvatarState('idle');
-      setMessages(prev => [...prev, { sender: 'aura', text: `System anomaly: ${e.message}` }]);
+      appendAssistantReply("I can't reach my backend service right now. Check Device Control health diagnostics.");
     }
   };
 
-
-  // Launch Autonomous Agent Task
-  const handleLaunchAgentTask = (taskPrompt) => {
-    aiAgentService.executeTask(taskPrompt, (triggeredState) => {
-      setAvatarState(triggeredState);
-    });
+  const handleRunGoal = async (goalText) => {
+    setIsThinking(true);
+    try {
+      const s = settingsRef.current;
+      const plan = await auraApi.planTask({
+        task: goalText,
+        provider: s.provider,
+        apiKey: apiKeyRef.current || undefined,
+        model: s.model,
+        ollamaUrl: s.ollamaUrl,
+      });
+      setIsThinking(false);
+      const outcome = await taskRunner.runSteps(goalText, plan.steps || [], plan.planner || 'router');
+      appendAssistantReply(outcome.spoken);
+      return outcome;
+    } catch (err) {
+      setIsThinking(false);
+      const msg = `Could not run task: ${err.message}`;
+      appendAssistantReply(msg);
+      return { ok: false, spoken: msg };
+    }
   };
 
-  const handleToggleVoiceInput = () => {
-    const active = speechService.toggleListening((transcript) => {
-      handleSendMessage(transcript);
-    });
-    setIsListening(active);
+  const handleRunTool = async (step) => {
+    const normalized = {
+      id: `step_${Date.now()}`,
+      tool: step.tool,
+      description: step.description,
+      permission: step.permission || 'READ',
+      params: step.params || {},
+      requiresConfirmation: Boolean(step.requiresConfirmation || step.permission === 'ADMIN'),
+    };
+    const outcome = await taskRunner.runSteps(step.description, [normalized], 'manual');
+    speechService.speak(outcome.spoken);
+    return outcome;
   };
 
-  const handleToggleHum = () => {
-    const nextState = !isHumActive;
-    audioSynth.toggleHologramHum(nextState);
-    setIsHumActive(nextState);
+  const handleStopAll = async () => {
+    speechService.stopSpeaking();
+    await taskRunner.stopAll();
+    setIsThinking(false);
+    setIsExecuting(false);
+    setApprovalRequest(null);
   };
 
-  if (isOverlayMode) {
-    return (
-      <div style={{ width: '100vw', height: '100vh', position: 'relative', pointerEvents: 'none', overflow: 'hidden' }}>
-        {/* Floating Hologram Stage (Bottom-Right) */}
-        <div
-          onMouseEnter={handleOverlayPointerEnter}
-          onMouseLeave={handleOverlayPointerLeave}
-          style={{
-            position: 'fixed',
-            bottom: '18px',
-            right: '18px',
-            width: '380px',
-            height: '470px',
-            pointerEvents: 'auto',
-            display: 'flex',
-            flexDirection: 'column',
-            borderRadius: '14px',
-            border: `1px solid ${currentColor.hex}55`,
-            background: 'radial-gradient(circle at 50% 45%, rgba(0, 240, 255, 0.12), rgba(5, 8, 17, 0.25) 75%)',
-            backdropFilter: 'blur(4px)',
-            boxShadow: `0 0 28px ${currentColor.hex}25`
-          }}
-        >
-          {/* Floating Mini Controls */}
-          <div style={{ position: 'absolute', top: '10px', right: '10px', zIndex: 30, display: 'flex', gap: '6px' }}>
-            <button
-              onClick={handleToggleVoiceInput}
-              className="cyber-btn"
-              style={{
-                padding: '5px 8px',
-                fontSize: '0.68rem',
-                borderColor: isListening ? '#ff007f' : undefined,
-                color: isListening ? '#ff007f' : undefined
-              }}
-              title="Voice Command"
-            >
-              {isListening ? <Mic size={13} /> : <MicOff size={13} />}
-            </button>
-            <button
-              onClick={() => handleToggleOverlayMode(false)}
-              className="cyber-btn"
-              style={{ padding: '5px 9px', fontSize: '0.68rem' }}
-              title="Return to Full Dashboard"
-            >
-              <Maximize2 size={12} /> DASHBOARD
-            </button>
-          </div>
+  const handleSaveSettings = async (nextSettings, nextApiKey) => {
+    setSettings(nextSettings);
+    setApiKey(nextApiKey);
+    try {
+      localStorage.setItem('aura_api_key', nextApiKey || '');
+    } catch (_e) {}
+    try {
+      const saved = await auraApi.updateSettings(nextSettings);
+      if (saved.settings) setSettings((prev) => ({ ...prev, ...saved.settings }));
+    } catch (_e) {}
+  };
 
-          <div style={{ flex: 1 }}>
-            <AuraFullBodyAvatar
-              colorHex={currentColor.hex}
-              accentHex={currentColor.accent}
-              avatarState={avatarState}
-              danceStyle={danceStyle}
-              audioLevel={audioLevel}
-              musicAudio={musicTelemetry}
-              isWireframe={isWireframe}
-              modelPreset={modelPreset}
-              onSelectModelPreset={setModelPreset}
-              customGlbUrl={customGlbUrl}
-            />
-          </div>
+  const handleToggleTheme = async () => {
+    const nextTheme = settings.theme === 'dark' ? 'light' : 'dark';
+    const next = { ...settings, theme: nextTheme };
+    setSettings(next);
+    await auraApi.updateSettings({ theme: nextTheme }).catch(() => {});
+  };
 
-          {subtitle && (
-            <div style={{ margin: '0 12px 8px', background: 'rgba(5, 8, 17, 0.85)', border: `1px solid ${currentColor.hex}55`, borderRadius: '6px', padding: '6px 10px', color: '#ffffff', fontFamily: 'var(--font-rajdhani)', fontSize: '0.85rem', textAlign: 'center' }}>
-              "{subtitle}"
-            </div>
-          )}
+  const handleToggleMemory = async () => {
+    const nextVal = !settings.memoryEnabled;
+    const next = { ...settings, memoryEnabled: nextVal };
+    setSettings(next);
+    await auraApi.updateSettings({ memoryEnabled: nextVal }).catch(() => {});
+  };
 
-          {/* Compact Quick Command Input */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!overlayInput.trim()) return;
-              handleSendMessage(overlayInput);
-              setOverlayInput('');
-            }}
-            style={{ display: 'flex', gap: '6px', padding: '0 12px 12px' }}
-          >
-            <input
-              type="text"
-              value={overlayInput}
-              onChange={(e) => setOverlayInput(e.target.value)}
-              placeholder="Command AURA (e.g. open notepad, volume up)..."
-              style={{
-                flex: 1,
-                background: 'rgba(5, 8, 17, 0.88)',
-                border: `1px solid ${currentColor.hex}44`,
-                borderRadius: '6px',
-                padding: '7px 10px',
-                color: '#ffffff',
-                fontSize: '0.78rem',
-                fontFamily: 'var(--font-mono)',
-                outline: 'none'
-              }}
-            />
-            <button type="submit" className="cyber-btn" style={{ padding: '7px 10px' }} title="Send Command">
-              <Send size={13} />
-            </button>
-          </form>
-        </div>
+  const handleNewConversation = () => {
+    setConversationId(null);
+    setMessages([]);
+    setPage('home');
+  };
 
-        {/* Keep Security Guardrail Modal interactive on top of Overlay */}
-        <div onMouseEnter={handleOverlayPointerEnter} onMouseLeave={handleOverlayPointerLeave} style={{ pointerEvents: confirmationRequest ? 'auto' : 'none' }}>
-          <SecurityConfirmationModal
-            isOpen={!!confirmationRequest}
-            step={confirmationRequest?.step}
-            onConfirm={() => {
-              if (confirmationRequest?.onConfirm) confirmationRequest.onConfirm();
-              setConfirmationRequest(null);
-            }}
-            onReject={() => {
-              if (confirmationRequest?.onReject) confirmationRequest.onReject();
-              setConfirmationRequest(null);
-            }}
-            colorHex={currentColor.hex}
-          />
-        </div>
-      </div>
+  const handleOpenConversation = (id, msgs) => {
+    setConversationId(id);
+    setMessages(
+      (msgs || []).map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+      }))
     );
-  }
+    setPage('home');
+  };
+
+  const handleApprove = () => {
+    if (approvalRequest?.onApprove) approvalRequest.onApprove();
+    setApprovalRequest(null);
+  };
+
+  const handleDeny = () => {
+    if (approvalRequest?.onDeny) approvalRequest.onDeny();
+    setApprovalRequest(null);
+  };
 
   return (
-    <div style={{ width: '100vw', minHeight: '100vh', display: 'flex', flexDirection: 'column', position: 'relative' }}>
-      {/* Background Cyber Grid & Overlay */}
-      <div className="cyber-bg" />
-      <div className="scanline-overlay" />
-
-      {/* TOP HUD HEADER */}
-      <HUDHeader
-        activeProvider={llmService.provider || 'builtin'}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenCustomizer={() => setIsCustomizerOpen(true)}
-        isHumActive={isHumActive}
-        onToggleHum={handleToggleHum}
-        viewMode={viewMode}
-        onSelectViewMode={setViewMode}
-        avatarState={avatarState}
-        isListening={isListening}
-        onToggleListen={handleToggleVoiceInput}
-        isWakeWordActive={isWakeWordActive}
-        onToggleWakeWord={() => setIsWakeWordActive(prev => !prev)}
-        isOverlayMode={isOverlayMode}
-        onToggleOverlayMode={() => handleToggleOverlayMode()}
-        colorHex={currentColor.hex}
-      />
-
-      {/* MAIN DASHBOARD (SPLIT VIEW) */}
-      {viewMode === 'split' && (
-        <main className="dashboard-workspace" style={{ padding: '16px', display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '16px', flex: 1, minHeight: 'calc(100vh - 65px)' }}>
-          {/* LEFT COLUMN: 3D Holographic Stage + Music Deck */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minHeight: '520px' }}>
-            
-            {/* 3D Full-Body Humanoid Avatar Stage */}
-            <div className="cyber-glass" style={{ flex: 1, minHeight: '400px', position: 'relative', border: `1px solid ${currentColor.hex}44`, borderRadius: '8px' }}>
-              <div className="hud-corner-tl" />
-              <div className="hud-corner-br" />
-
-              {/* Real 3D Full-Body Hologram Canvas */}
-              <AuraFullBodyAvatar
-                colorHex={currentColor.hex}
-                accentHex={currentColor.accent}
-                avatarState={avatarState}
-                danceStyle={danceStyle}
-                audioLevel={audioLevel}
-                musicAudio={musicTelemetry}
-                isWireframe={isWireframe}
-                modelPreset={modelPreset}
-                onSelectModelPreset={setModelPreset}
-                customGlbUrl={customGlbUrl}
-              />
-
-              {/* Live Subtitle Bar */}
-              {subtitle && (
-                <div style={{ position: 'absolute', bottom: '16px', left: '20px', right: '20px', zIndex: 15, background: 'rgba(5, 8, 17, 0.85)', backdropFilter: 'blur(10px)', border: `1px solid ${currentColor.hex}55`, borderRadius: '6px', padding: '8px 14px', color: '#ffffff', fontFamily: 'var(--font-rajdhani)', fontSize: '0.95rem', fontWeight: 600, textAlign: 'center', boxShadow: `0 0 16px ${currentColor.hex}33` }}>
-                  "{subtitle}"
-                </div>
-              )}
-            </div>
-
-            {/* Music & Cyber Synth Beat Station */}
-            <AuraMusicDeck
-              currentDanceStyle={danceStyle}
-              onSelectDanceStyle={setDanceStyle}
-              onAvatarDanceTrigger={(actionOrStyle) => {
-                if (actionOrStyle === 'idle') {
-                  setAvatarState('idle');
-                } else {
-                  setDanceStyle(actionOrStyle);
-                  setAvatarState('dancing');
-                }
-              }}
-              colorHex={currentColor.hex}
-            />
+    <div className="app-shell">
+      {/* Simple Sidebar */}
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-left">
+            <span className={`status-dot ${backendOnline ? 'online' : 'error'}`} />
+            <span className="brand-name">AURA</span>
           </div>
+        </div>
 
-          {/* RIGHT COLUMN: Autonomous Agent Tasks + Neural Chat Stream */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minHeight: '520px' }}>
-            {/* Task Protocol Console */}
-            <div style={{ maxHeight: '340px' }}>
-              <AuraTaskPanel
-                agentState={agentState}
-                progress={agentProgress}
-                currentPlan={aiAgentService.currentPlan}
-                logs={executionLogs}
-                onCancelTask={() => aiAgentService.cancelCurrentTask()}
-                onQuickTask={handleLaunchAgentTask}
-                colorHex={currentColor.hex}
-              />
-            </div>
+        <nav className="nav-list">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                className={`nav-item ${page === item.id ? 'active' : ''}`}
+                onClick={() => setPage(item.id)}
+              >
+                <Icon size={17} />
+                <span className="nav-label">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-            {/* Neural Chat Stream */}
-            <div style={{ flex: 1, minHeight: '340px' }}>
-              <ChatPanel
-                messages={messages}
-                onSendMessage={handleSendMessage}
-                isThinking={isThinking}
-                colorHex={currentColor.hex}
-              />
-            </div>
+        <div className="sidebar-footer">
+          <div className="row" style={{ padding: '0 8px' }}>
+            <span className={`status-dot ${backendOnline ? 'online' : 'error'}`} />
+            <span className="muted sidebar-footer-text">
+              {backendOnline ? 'Service connected' : 'Service offline'}
+            </span>
           </div>
-        </main>
-      )}
+        </div>
+      </aside>
 
-      {/* 3D STAGE FOCUS VIEW */}
-      {viewMode === 'stage' && (
-        <main style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '16px', padding: '16px', zIndex: 1, minHeight: 'calc(100vh - 65px)' }}>
-          <div className="cyber-glass" style={{ flex: 1, position: 'relative', minHeight: '520px', border: `1px solid ${currentColor.hex}55`, borderRadius: '8px' }}>
-            <div className="hud-corner-tl" />
-            <div className="hud-corner-br" />
-
-            <AuraFullBodyAvatar
-              colorHex={currentColor.hex}
-              accentHex={currentColor.accent}
-              avatarState={avatarState}
-              danceStyle={danceStyle}
-              audioLevel={audioLevel}
-              musicAudio={musicTelemetry}
-              isWireframe={isWireframe}
-              modelPreset={modelPreset}
-              onSelectModelPreset={setModelPreset}
-              customGlbUrl={customGlbUrl}
-            />
-
-            {subtitle && (
-              <div style={{ position: 'absolute', bottom: '24px', left: '40px', right: '40px', zIndex: 15, background: 'rgba(5, 8, 17, 0.85)', backdropFilter: 'blur(10px)', border: `1px solid ${currentColor.hex}55`, borderRadius: '8px', padding: '12px 20px', color: '#ffffff', fontFamily: 'var(--font-rajdhani)', fontSize: '1.1rem', fontWeight: 600, textAlign: 'center' }}>
-                "{subtitle}"
-              </div>
+      {/* Main Content */}
+      <div className="main-area">
+        <header className="topbar">
+          <div className="row">
+            <span style={{ fontWeight: 600 }}>
+              {NAV_ITEMS.find((n) => n.id === page)?.label || 'Home'}
+            </span>
+          </div>
+          <div className="topbar-controls">
+            <button className="btn btn-icon" onClick={handleToggleTheme} title="Toggle light / dark theme">
+              {settings.theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+            <button className="btn btn-icon" onClick={() => setPage('settings')} title="Settings">
+              <Settings size={15} />
+            </button>
+            {isDesktop && (
+              <>
+                <button className="btn btn-icon" onClick={() => window.auraDesktop.windowControl('minimize')} title="Minimize">
+                  <Minus size={14} />
+                </button>
+                <button className="btn btn-icon" onClick={() => window.auraDesktop.windowControl('maximize')} title="Maximize">
+                  <Square size={12} />
+                </button>
+                <button className="btn btn-icon" onClick={() => window.auraDesktop.windowControl('close')} title="Close">
+                  <X size={14} />
+                </button>
+              </>
             )}
           </div>
+        </header>
 
-          <AuraMusicDeck
-            currentDanceStyle={danceStyle}
-            onSelectDanceStyle={setDanceStyle}
-            onAvatarDanceTrigger={(actionOrStyle) => {
-              if (actionOrStyle === 'idle') {
-                setAvatarState('idle');
-              } else {
-                setDanceStyle(actionOrStyle);
-                setAvatarState('dancing');
-              }
-            }}
-            colorHex={currentColor.hex}
-          />
-        </main>
-      )}
-
-      {/* AGENT TASKS VIEW */}
-      {viewMode === 'tasks' && (
-        <main style={{ flex: 1, display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '16px', padding: '16px', zIndex: 1, minHeight: 'calc(100vh - 65px)' }}>
-          <AuraTaskPanel
-            agentState={agentState}
-            progress={agentProgress}
-            currentPlan={aiAgentService.currentPlan}
-            logs={executionLogs}
-            onCancelTask={() => aiAgentService.cancelCurrentTask()}
-            onQuickTask={handleLaunchAgentTask}
-            colorHex={currentColor.hex}
-          />
-          <ChatPanel
-            messages={messages}
-            onSendMessage={handleSendMessage}
-            isThinking={isThinking}
-            colorHex={currentColor.hex}
-          />
-        </main>
-      )}
-
-      {/* CHAT VIEW */}
-      {viewMode === 'chat' && (
-        <main style={{ flex: 1, display: 'grid', gridTemplateColumns: '1fr', gap: '16px', padding: '16px', zIndex: 1, minHeight: 'calc(100vh - 65px)', position: 'relative' }}>
-          <div style={{ position: 'fixed', top: '75px', right: '24px', width: '240px', height: '300px', zIndex: 100 }} className="cyber-glass">
-            <AuraFullBodyAvatar
-              colorHex={currentColor.hex}
-              accentHex={currentColor.accent}
-              avatarState={avatarState}
-              danceStyle={danceStyle}
-              audioLevel={audioLevel}
-              musicAudio={musicTelemetry}
-              isWireframe={isWireframe}
-              modelPreset={modelPreset}
-              onSelectModelPreset={setModelPreset}
-              customGlbUrl={customGlbUrl}
+        <main className="page-scroll">
+          {page === 'home' && (
+            <HomePage
+              messages={messages}
+              assistantState={assistantState}
+              isListening={isListening}
+              interimTranscript={interimTranscript}
+              onToggleMic={() => speechService.toggleListening()}
+              onSendMessage={handleSendMessage}
+              onStopAll={handleStopAll}
+              onClearChat={handleNewConversation}
             />
-          </div>
-
-          <ChatPanel
-            messages={messages}
-            onSendMessage={handleSendMessage}
-            isThinking={isThinking}
-            colorHex={currentColor.hex}
-          />
+          )}
+          {page === 'conversations' && (
+            <ConversationsPage
+              activeConversationId={conversationId}
+              onOpenConversation={handleOpenConversation}
+              onNewConversation={handleNewConversation}
+            />
+          )}
+          {page === 'tasks' && (
+            <TasksPage activeTask={activeTask} onRunGoal={handleRunGoal} onStopAll={handleStopAll} />
+          )}
+          {page === 'device' && (
+            <DeviceControlPage onRunTool={handleRunTool} onStopAll={handleStopAll} />
+          )}
+          {page === 'memory' && (
+            <MemoryPage memoryEnabled={settings.memoryEnabled} onToggleMemory={handleToggleMemory} />
+          )}
+          {page === 'settings' && (
+            <SettingsPage settings={settings} apiKey={apiKey} onSave={handleSaveSettings} />
+          )}
         </main>
-      )}
+      </div>
 
-      {/* Security Authorization Guardrail Modal */}
-      <SecurityConfirmationModal
-        isOpen={!!confirmationRequest}
-        step={confirmationRequest?.step}
-        onConfirm={() => {
-          if (confirmationRequest?.onConfirm) confirmationRequest.onConfirm();
-          setConfirmationRequest(null);
-        }}
-        onReject={() => {
-          if (confirmationRequest?.onReject) confirmationRequest.onReject();
-          setConfirmationRequest(null);
-        }}
-        colorHex={currentColor.hex}
-      />
-
-      {/* AI Core Settings Modal */}
-      <LLMConfigModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        onSave={({ provider }) => llmService.provider = provider}
-      />
-
-      {/* Hologram Calibrator Modal */}
-      <HologramControlsModal
-        isOpen={isCustomizerOpen}
-        onClose={() => setIsCustomizerOpen(false)}
-        colorThemes={COLOR_THEMES}
-        currentColor={currentColor}
-        onSelectColor={setCurrentColor}
-        isWireframe={isWireframe}
-        onToggleWireframe={() => setIsWireframe(prev => !prev)}
-        modelPreset={modelPreset}
-        onSelectModelPreset={setModelPreset}
-        customGlbUrl={customGlbUrl}
-        onUpdateGlbUrl={setCustomGlbUrl}
-      />
+      <ApprovalDialog request={approvalRequest} />
     </div>
   );
 }
-

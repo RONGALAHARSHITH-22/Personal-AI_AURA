@@ -1,229 +1,270 @@
-// AURA Voice & Speech Recognition Core (JARVIS Architecture)
+// AURA Voice-First Speech Engine (STT, natural TTS, interruption, continuous loop, optional wake word)
+
+const WAKE_RE = /^(?:hey\s+aura|hi\s+aura|ok\s+aura|okay\s+aura|aura)[,\s:]*(.*)$/i;
+
 class SpeechService {
   constructor() {
     this.synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
     this.recognition = null;
+    this.isSupported = false;
     this.isListening = false;
     this.isSpeaking = false;
-    this.isWakeWordActive = true;
-    this.wakeWord = 'aura';
-    this.continuous = false;
-    
-    // Callbacks
-    this.onSpeechResultCallback = null;
-    this.onWakeWordTriggered = null;
-    this.onSpeakingStateChange = null;
-    this.onSubtitleCallback = null;
-    this.onListeningChange = null;
 
-    // Configurable voice metrics
-    this.voicePitch = 1.05;
+    // User-configurable settings
+    this.voiceEnabled = true;
+    this.wakeWordEnabled = false;
+    this.continuousConversation = false;
     this.voiceRate = 1.0;
-    this.selectedVoice = null;
+    this.voiceVolume = 1.0;
+    this.voicePitch = 1.0;
+    this.selectedVoiceName = '';
     this.availableVoices = [];
 
-    this.initRecognition();
-    this.loadVoices();
+    // Internal state
+    this._shouldKeepListening = false;
+    this._awaitingCommandAfterWake = false;
+    this._lastWakeAt = 0;
+
+    // Callbacks
+    this.onFinalTranscript = null;
+    this.onInterimTranscript = null;
+    this.onWakeWord = null;
+    this.onSpeakingChange = null;
+    this.onListeningChange = null;
+    this.onError = null;
+
+    this._initRecognition();
+    this._loadVoices();
   }
 
-  loadVoices() {
+  applyConfig(cfg = {}) {
+    if (typeof cfg.voiceEnabled === 'boolean') this.voiceEnabled = cfg.voiceEnabled;
+    if (typeof cfg.wakeWordEnabled === 'boolean') this.wakeWordEnabled = cfg.wakeWordEnabled;
+    if (typeof cfg.continuousConversation === 'boolean') this.continuousConversation = cfg.continuousConversation;
+    if (cfg.voiceRate !== undefined) this.voiceRate = Math.max(0.6, Math.min(1.6, Number(cfg.voiceRate) || 1.0));
+    if (cfg.voiceVolume !== undefined) this.voiceVolume = Math.max(0, Math.min(1, Number(cfg.voiceVolume) ?? 1.0));
+    if (cfg.voicePitch !== undefined) this.voicePitch = Math.max(0.7, Math.min(1.4, Number(cfg.voicePitch) || 1.0));
+    if (typeof cfg.voiceName === 'string') this.selectedVoiceName = cfg.voiceName;
+  }
+
+  getVoices() {
+    return this.availableVoices;
+  }
+
+  _pickVoice() {
+    if (!this.availableVoices.length) return null;
+    if (this.selectedVoiceName) {
+      const exact = this.availableVoices.find((v) => v.name === this.selectedVoiceName);
+      if (exact) return exact;
+    }
+    return (
+      this.availableVoices.find(
+        (v) =>
+          v.lang.startsWith('en') &&
+          /natural|aria|jenny|sonia|samantha|google uk english female|google us english|zira/i.test(v.name)
+      ) ||
+      this.availableVoices.find((v) => v.lang.startsWith('en')) ||
+      this.availableVoices[0]
+    );
+  }
+
+  _loadVoices() {
     if (!this.synth) return;
-    const updateVoices = () => {
-      const voices = this.synth.getVoices();
-      this.availableVoices = voices;
-
-      // Look for smooth, futuristic British or US female/neutral voices (JARVIS/AURA style)
-      const auraVoice = voices.find(v => 
-        v.lang.startsWith('en') && (
-          v.name.includes('Natural') ||
-          v.name.includes('Google UK English Female') || 
-          v.name.includes('Samantha') || 
-          v.name.includes('Victoria') ||
-          v.name.includes('Zira') ||
-          v.name.includes('Karen') ||
-          v.name.includes('English')
-        )
-      ) || voices.find(v => v.lang.startsWith('en'));
-
-      this.selectedVoice = auraVoice || voices[0];
+    const update = () => {
+      this.availableVoices = this.synth.getVoices() || [];
     };
-
-    updateVoices();
+    update();
     if (this.synth.onvoiceschanged !== undefined) {
-      this.synth.onvoiceschanged = updateVoices;
+      this.synth.onvoiceschanged = update;
     }
   }
 
-  initRecognition() {
+  _initRecognition() {
     if (typeof window === 'undefined') return;
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      this.recognition = new SpeechRecognition();
-      this.recognition.continuous = true;
-      this.recognition.interimResults = true;
-      this.recognition.lang = 'en-US';
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      this.isSupported = false;
+      return;
+    }
+    this.isSupported = true;
+    const rec = new SR();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
 
-      this.recognition.onstart = () => {
-        this.isListening = true;
-        if (this.onListeningChange) this.onListeningChange(true);
-      };
+    rec.onstart = () => {
+      this.isListening = true;
+      if (this.onListeningChange) this.onListeningChange(true);
+    };
 
-      this.recognition.onresult = (event) => {
-        let interimTranscript = '';
-        let finalTranscript = '';
+    rec.onresult = (event) => {
+      let interim = '';
+      let finalText = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const chunk = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalText += chunk;
+        else interim += chunk;
+      }
 
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          const transcript = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalTranscript += transcript;
-          } else {
-            interimTranscript += transcript;
-          }
-        }
+      const display = (finalText || interim).trim();
+      if (display && this.onInterimTranscript) {
+        this.onInterimTranscript(display);
+      }
 
-        const candidateText = (finalTranscript || interimTranscript).trim();
+      // Interruption: if user begins speaking while Aura is speaking, stop TTS immediately
+      if (this.isSpeaking && display.length >= 2) {
+        this.stopSpeaking();
+      }
 
-        // Check for Wake-Word: "Hey Aura" / "Aura"
-        if (this.isWakeWordActive) {
-          const lower = candidateText.toLowerCase();
-          if (lower.includes('hey aura') || lower.includes('aura') || lower.includes('jarvis')) {
-            if (this.onWakeWordTriggered) {
-              this.onWakeWordTriggered(candidateText);
+      if (!finalText.trim()) return;
+      const cleanFinal = finalText.trim();
+
+      if (this.wakeWordEnabled && !this._awaitingCommandAfterWake) {
+        const match = cleanFinal.match(WAKE_RE);
+        if (match) {
+          const now = Date.now();
+          if (now - this._lastWakeAt > 1200) {
+            this._lastWakeAt = now;
+            const remainder = (match[1] || '').trim();
+            if (remainder.length > 0) {
+              if (this.onFinalTranscript) this.onFinalTranscript(remainder);
+            } else {
+              this._awaitingCommandAfterWake = true;
+              if (this.onWakeWord) this.onWakeWord();
             }
           }
         }
+        return;
+      }
 
-        if (finalTranscript && this.onSpeechResultCallback) {
-          this.onSpeechResultCallback(finalTranscript.trim());
-        }
-      };
+      this._awaitingCommandAfterWake = false;
+      if (this.onInterimTranscript) this.onInterimTranscript('');
+      if (this.onFinalTranscript) this.onFinalTranscript(cleanFinal);
 
-      this.recognition.onend = () => {
-        // If continuous listening mode is on, auto-restart
-        if (this.continuous) {
+      if (!this.continuousConversation && !this.wakeWordEnabled) {
+        this.stopListening();
+      }
+    };
+
+    rec.onerror = (err) => {
+      if (err.error !== 'aborted' && err.error !== 'no-speech' && this.onError) {
+        this.onError(err.error);
+      }
+      if (err.error === 'not-allowed' || err.error === 'service-not-allowed') {
+        this._shouldKeepListening = false;
+        this.isListening = false;
+        if (this.onListeningChange) this.onListeningChange(false);
+      }
+    };
+
+    rec.onend = () => {
+      this.isListening = false;
+      if (this._shouldKeepListening && (this.continuousConversation || this.wakeWordEnabled)) {
+        setTimeout(() => {
+          if (!this._shouldKeepListening || this.isSpeaking) return;
           try {
-            this.recognition.start();
-          } catch (e) {
-            this.isListening = false;
-            if (this.onListeningChange) this.onListeningChange(false);
-          }
-        } else {
-          this.isListening = false;
-          if (this.onListeningChange) this.onListeningChange(false);
-        }
-      };
+            rec.start();
+          } catch (_e) {}
+        }, 220);
+      } else {
+        if (this.onListeningChange) this.onListeningChange(false);
+      }
+    };
 
-      this.recognition.onerror = (err) => {
-        // Ignore aborted error on manual stop
-        if (err.error !== 'aborted') {
-          console.warn('Speech recognition warning:', err.error);
-        }
-        if (!this.continuous) {
-          this.isListening = false;
-          if (this.onListeningChange) this.onListeningChange(false);
-        }
-      };
-    }
+    this.recognition = rec;
   }
 
-  startListening(onResult, isContinuous = false) {
+  startListening() {
     if (!this.recognition) {
-      console.warn('Web Speech API not available.');
+      if (this.onError) this.onError('Speech recognition is not supported in this browser.');
       return false;
     }
-    this.onSpeechResultCallback = onResult;
-    this.continuous = isContinuous;
-
-    // If currently speaking, interrupt before listening
     if (this.isSpeaking) {
       this.stopSpeaking();
     }
-
+    this._shouldKeepListening = this.continuousConversation || this.wakeWordEnabled;
     try {
       this.recognition.start();
       this.isListening = true;
       if (this.onListeningChange) this.onListeningChange(true);
       return true;
-    } catch (e) {
-      this.isListening = false;
-      return false;
+    } catch (_e) {
+      // May already be running
+      return this.isListening;
     }
   }
 
   stopListening() {
-    this.continuous = false;
-    if (this.recognition && this.isListening) {
+    this._shouldKeepListening = false;
+    this._awaitingCommandAfterWake = false;
+    if (this.recognition) {
       try {
         this.recognition.stop();
-      } catch (e) {}
-      this.isListening = false;
-      if (this.onListeningChange) this.onListeningChange(false);
+      } catch (_e) {}
     }
+    this.isListening = false;
+    if (this.onInterimTranscript) this.onInterimTranscript('');
+    if (this.onListeningChange) this.onListeningChange(false);
   }
 
-  toggleListening(onResult) {
-    if (this.isListening) {
+  toggleListening() {
+    if (this.isListening || this._shouldKeepListening) {
       this.stopListening();
       return false;
-    } else {
-      return this.startListening(onResult, false);
     }
+    return this.startListening();
   }
 
-  speak(text, onEndCallback = null) {
-    if (!this.synth) return;
+  speak(text, onDone = null) {
+    if (!this.voiceEnabled || !this.synth) {
+      if (onDone) onDone();
+      return;
+    }
 
-    // Interrupt previous vocalization immediately
     this.synth.cancel();
-
-    // Clean markdown and formatting symbols for natural conversational vocalization
-    const cleanText = text
-      .replace(/```[\s\S]*?```/g, 'Here is the requested code snippet.')
+    const clean = String(text || '')
+      .replace(/```[\s\S]*?```/g, 'Code is shown on screen.')
       .replace(/[*_#`~>]/g, '')
-      .replace(/\[.*?\]/g, '')
       .trim();
-
-    if (!cleanText) return;
-
-    // Broadcast subtitle
-    if (this.onSubtitleCallback) {
-      this.onSubtitleCallback(cleanText);
+    if (!clean) {
+      if (onDone) onDone();
+      return;
     }
 
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    if (this.selectedVoice) {
-      utterance.voice = this.selectedVoice;
-    }
-    utterance.pitch = this.voicePitch;
+    const utterance = new SpeechSynthesisUtterance(clean);
+    const voice = this._pickVoice();
+    if (voice) utterance.voice = voice;
     utterance.rate = this.voiceRate;
+    utterance.volume = this.voiceVolume;
+    utterance.pitch = this.voicePitch;
+
+    const resumeAfterSpeak = () => {
+      this.isSpeaking = false;
+      if (this.onSpeakingChange) this.onSpeakingChange(false);
+      if (onDone) onDone();
+      if (this._shouldKeepListening && (this.continuousConversation || this.wakeWordEnabled) && !this.isListening) {
+        try {
+          this.recognition?.start();
+        } catch (_e) {}
+      }
+    };
 
     utterance.onstart = () => {
       this.isSpeaking = true;
-      if (this.onSpeakingStateChange) this.onSpeakingStateChange(true);
+      if (this.onSpeakingChange) this.onSpeakingChange(true);
     };
-
-    utterance.onend = () => {
-      this.isSpeaking = false;
-      if (this.onSpeakingStateChange) this.onSpeakingStateChange(false);
-      if (this.onSubtitleCallback) this.onSubtitleCallback('');
-      if (onEndCallback) onEndCallback();
-    };
-
-    utterance.onerror = () => {
-      this.isSpeaking = false;
-      if (this.onSpeakingStateChange) this.onSpeakingStateChange(false);
-      if (this.onSubtitleCallback) this.onSubtitleCallback('');
-    };
+    utterance.onend = resumeAfterSpeak;
+    utterance.onerror = resumeAfterSpeak;
 
     this.synth.speak(utterance);
   }
 
   stopSpeaking() {
-    if (this.synth) {
-      this.synth.cancel();
+    if (!this.synth) return;
+    this.synth.cancel();
+    if (this.isSpeaking) {
       this.isSpeaking = false;
-      if (this.onSpeakingStateChange) this.onSpeakingStateChange(false);
-      if (this.onSubtitleCallback) this.onSubtitleCallback('');
+      if (this.onSpeakingChange) this.onSpeakingChange(false);
     }
   }
 }
