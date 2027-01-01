@@ -11,8 +11,10 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from db import check_db_health, list_incidents, reconnect_db, record_incident
+from ollama_runtime import check_ollama_sync
 
-LOG_DIR = Path(os.environ.get("AURA_DATA_DIR", Path(__file__).resolve().parent / "data"))
+_ENV_DATA_DIR = os.environ.get("AURA_DATA_DIR", "").strip()
+LOG_DIR = (Path(_ENV_DATA_DIR) / "logs") if _ENV_DATA_DIR else (Path(__file__).resolve().parent / "data")
 LOG_PATH = LOG_DIR / "aura.log"
 _SECRET_RE = re.compile(r"(api[_-]?key|token|password|authorization|secret)\s*[:=]\s*['\"]?[^\s'\",}&]+", re.IGNORECASE)
 
@@ -187,7 +189,7 @@ def get_git_checkpoint() -> Dict[str, Any]:
         return {"branch": "unknown", "commit": "unknown", "clean": False, "error": str(exc)}
 
 
-def collect_full_health(telemetry: Dict[str, Any], active_provider: str) -> Dict[str, Any]:
+def collect_full_health(telemetry: Dict[str, Any], active_provider: str, ollama_url: str = "") -> Dict[str, Any]:
     db_status = check_db_health()
     if db_status["status"] != "ok":
         safe_recover_component("database")
@@ -196,11 +198,26 @@ def collect_full_health(telemetry: Dict[str, Any], active_provider: str) -> Dict
     cpu = float(telemetry.get("cpuPercent") or 0)
     mem_pct = float((telemetry.get("memory") or {}).get("percentUsed") or 0)
 
+    ollama_info = check_ollama_sync(ollama_url or None, timeout=1.0)
+    if (active_provider or "").lower() == "ollama" and not ollama_info.get("connected"):
+        ai_health = {
+            "status": "degraded",
+            "provider": active_provider,
+            "message": "Local Ollama server unreachable; fallback enabled.",
+            "ollama": ollama_info,
+        }
+    else:
+        ai_health = {
+            "status": "ok",
+            "provider": active_provider,
+            "ollama": ollama_info,
+        }
+
     components = {
         "backend": {"status": "ok", "message": "FastAPI service responding"},
         "database": db_status,
         "device_control": {"status": "ok", "platform": telemetry.get("os", "unknown")},
-        "ai_provider": {"status": "ok", "provider": active_provider},
+        "ai_provider": ai_health,
         "resources": {
             "status": "warning" if (cpu > 90 or mem_pct > 92) else "ok",
             "cpuPercent": cpu,
@@ -210,7 +227,7 @@ def collect_full_health(telemetry: Dict[str, Any], active_provider: str) -> Dict
     }
 
     overall = "ok"
-    if any(c["status"] == "error" for c in components.values()):
+    if any(c["status"] in ("error", "degraded") for c in components.values()):
         overall = "degraded"
     elif any(c["status"] == "warning" for c in components.values()):
         overall = "warning"

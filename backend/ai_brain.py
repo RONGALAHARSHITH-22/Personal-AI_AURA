@@ -3,13 +3,153 @@
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
 
-from db import record_incident
+from db import record_audit, record_incident
 from device_control import TOOL_REGISTRY, WEBSITE_SHORTCUTS, get_battery_status, get_system_telemetry
+from device_manifest import get_capabilities_summary
+import emotion
+from multilingual import (
+    detect_language,
+    get_phrase,
+    is_mixed_language,
+    normalize_command_clause,
+    split_clauses,
+)
+from ollama_runtime import stream_ollama_chat
+import personality
 from self_healing import classify_severity, log_event
+
+_PROSODY_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def build_character_system_prompt() -> str:
+    st = emotion.get_state(apply_decay=True)
+    tr = personality.get_personality()
+    caps = get_capabilities_summary()
+    verbosity_word = "very brief" if tr["verbosity"] < 0.35 else ("concise" if tr["verbosity"] < 0.7 else "detailed")
+    return (
+        f"You are AURA. Current mood: {st['label']} (v={st['valence']:.2f}, a={st['arousal']:.2f}, d={st['dominance']:.2f}). "
+        f"Personality: warmth={tr['warmth']}, formality={tr['formality']}, humour={tr['humour']}, energy={tr['energy']}, verbosity={tr['verbosity']}. "
+        f"Speak with prosody appropriate to mood. Keep replies {verbosity_word}. "
+        f"Your local device tools (TOOL_REGISTRY) are: {caps}.\n"
+        "Voice I/O note: the AURA desktop app already captures the user's microphone, transcribes their speech, and speaks your reply aloud. "
+        "Never say you cannot access the microphone or local device.\n"
+        "Tool-calling rule: if the user requests a local device action (e.g. open an app, check battery, close a program, take a screenshot, list windows), "
+        "respond ONLY with a fenced json block containing {\"tool_call\":{\"tool\":\"<exact_name_from_TOOL_REGISTRY>\",\"params\":{...},\"description\":\"<short summary>\"}}.\n"
+        "Otherwise you may append a fenced json block {\"emotion\":\"...\",\"prosody\":{\"rate\":1.0,\"pitch\":0.0,\"emphasis\":[]}} at the end.\n"
+        + SYSTEM_PROMPT
+    )
+
+
+_GEMINI_TYPE_MAP = {
+    "string": "STRING",
+    "str": "STRING",
+    "int": "INTEGER",
+    "integer": "INTEGER",
+    "float": "NUMBER",
+    "number": "NUMBER",
+    "bool": "BOOLEAN",
+    "boolean": "BOOLEAN",
+    "list": "ARRAY",
+    "array": "ARRAY",
+    "dict": "OBJECT",
+    "object": "OBJECT",
+}
+
+
+def build_gemini_tool_declarations() -> List[Dict[str, Any]]:
+    """Generate Gemini-compatible functionDeclarations strictly from TOOL_REGISTRY."""
+    decls: List[Dict[str, Any]] = []
+    for name, meta in TOOL_REGISTRY.items():
+        props: Dict[str, Any] = {}
+        required: List[str] = []
+        raw_params = meta.get("params") or {}
+        if isinstance(raw_params, dict):
+            for p_name, p_type in raw_params.items():
+                type_str = str(p_type or "string").strip()
+                is_opt = type_str.endswith("?") or "|" in type_str
+                base = type_str.rstrip("?").split("|")[0].strip().lower()
+                g_type = _GEMINI_TYPE_MAP.get(base, "STRING")
+                schema: Dict[str, Any] = {"type": g_type}
+                if g_type == "ARRAY":
+                    schema["items"] = {"type": "STRING"}
+                props[str(p_name)] = schema
+                if not is_opt:
+                    required.append(str(p_name))
+        param_schema: Dict[str, Any] = {"type": "OBJECT", "properties": props}
+        if required:
+            param_schema["required"] = required
+        decls.append({
+            "name": name,
+            "description": f"[{meta.get('permission', 'READ')}] {meta.get('description', name)}",
+            "parameters": param_schema,
+        })
+    return decls
+
+
+def _extract_validated_tool_calls(reply_text: str) -> List[Dict[str, Any]]:
+    """Extract and validate one or more structured tool calls against TOOL_REGISTRY."""
+    raw = (reply_text or "").strip()
+    m = _PROSODY_BLOCK_RE.search(raw)
+    if not m:
+        return []
+    try:
+        payload = json.loads(m.group(1))
+    except Exception:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    raw_calls: List[Any] = []
+    if isinstance(payload.get("tool_calls"), list):
+        raw_calls = payload["tool_calls"]
+    elif isinstance(payload.get("tool_call"), dict):
+        raw_calls = [payload["tool_call"]]
+    steps: List[Dict[str, Any]] = []
+    for item in raw_calls[:6]:
+        if not isinstance(item, dict):
+            continue
+        tool_name = str(item.get("tool") or "").strip()
+        if tool_name not in TOOL_REGISTRY:
+            continue
+        steps.append(
+            _normalize_step(
+                {
+                    "tool": tool_name,
+                    "description": str(item.get("description") or f"Run {tool_name}"),
+                    "params": item.get("params") if isinstance(item.get("params"), dict) else {},
+                },
+                len(steps) + 1,
+            )
+        )
+    return steps
+
+
+def _extract_validated_tool_call(reply_text: str) -> Optional[Dict[str, Any]]:
+    calls = _extract_validated_tool_calls(reply_text)
+    return calls[0] if calls else None
+
+
+def parse_and_strip_prosody(reply_text: str) -> Dict[str, Any]:
+    """Parse trailing fenced JSON emotion/prosody block, strip it from reply, and update emotion state."""
+    raw = (reply_text or "").strip()
+    m = _PROSODY_BLOCK_RE.search(raw)
+    if not m:
+        return {"text": raw, "prosody": None, "emotion": emotion.get_state(apply_decay=False)}
+    try:
+        meta = json.loads(m.group(1))
+        clean_text = raw[:m.start()].strip()
+        em_label = meta.get("emotion")
+        if em_label in emotion.EMOTION_LABELS:
+            new_state = emotion.set_emotion_manual(label=em_label)
+        else:
+            new_state = emotion.get_state(apply_decay=False)
+        prosody = meta.get("prosody") if isinstance(meta.get("prosody"), dict) else None
+        return {"text": clean_text, "prosody": prosody, "emotion": new_state}
+    except Exception:
+        return {"text": raw, "prosody": None, "emotion": emotion.get_state(apply_decay=False)}
 
 SYSTEM_PROMPT = (
     "You are AURA, a calm, intelligent, friendly personal desktop AI assistant. "
@@ -46,10 +186,45 @@ def _normalize_step(step: Dict[str, Any], idx: int) -> Dict[str, Any]:
 
 
 def plan_from_text(task_text: str) -> List[Dict[str, Any]]:
-    """Deterministic, safe intent router covering natural desktop commands and multi-step goals."""
+    """Deterministic, safe intent router covering single and multi-clause English/Telugu commands."""
+    raw_stripped = _strip_wake_word(task_text)
+    low_full = raw_stripped.lower().strip()
+    # Keep holistic multi-step dev-env goals intact instead of splitting on "and check"
+    if (
+        "prepare my development environment" in low_full
+        or "prepare dev environment" in low_full
+        or ("antigravity" in low_full and "backend" in low_full)
+    ):
+        return _plan_single_clause(raw_stripped)
+
+    clauses = split_clauses(task_text)
+    if len(clauses) > 1:
+        combined_steps: List[Dict[str, Any]] = []
+        for clause in clauses:
+            normalized = normalize_command_clause(clause)
+            sub_steps = _plan_single_clause(normalized)
+            for s in sub_steps:
+                s["id"] = f"step_{len(combined_steps) + 1}"
+                combined_steps.append(s)
+        if combined_steps:
+            return combined_steps
+
+    return _plan_single_clause(normalize_command_clause(_strip_wake_word(task_text)))
+
+
+def _plan_single_clause(task_text: str) -> List[Dict[str, Any]]:
     raw = _strip_wake_word(task_text)
     t = raw.lower().strip()
     steps: List[Dict[str, Any]] = []
+
+    # Block obvious path-traversal attempts from routing to file tools
+    if "..\\" in raw or "../" in raw:
+        return []
+
+    # Explicit shell commands take precedence over keyword matches (e.g. "PowerShell Get-Process")
+    if t.startswith("run command ") or t.startswith("powershell ") or t.startswith("exec "):
+        cmd = re.sub(r"^(run command|powershell|exec)\s+", "", raw, flags=re.IGNORECASE).strip()
+        return [_normalize_step({"tool": "run_command", "description": f"Run command: {cmd}", "params": {"command": cmd}}, 1)]
 
     # Compound goal example: prepare dev environment / open antigravity + check backend
     if "prepare my development environment" in t or "prepare dev environment" in t or ("antigravity" in t and "backend" in t):
@@ -72,7 +247,7 @@ def plan_from_text(task_text: str) -> List[Dict[str, Any]]:
     if "screenshot" in t or "capture screen" in t:
         return [_normalize_step({"tool": "take_screenshot", "description": "Capture a screenshot of the screen"}, 1)]
 
-    if "organize" in t and "desktop" in t:
+    if any(stem in t for stem in ("organize", "organizing", "organise", "organising")) and "desktop" in t:
         if "preview" in t or "show" in t or "check" in t:
             return [_normalize_step({"tool": "organize_desktop_preview", "description": "Preview how Desktop files will be grouped"}, 1)]
         return [
@@ -129,12 +304,8 @@ def plan_from_text(task_text: str) -> List[Dict[str, Any]]:
     if "lock screen" in t or "lock pc" in t or "lock computer" in t or "lock workstation" in t:
         return [_normalize_step({"tool": "lock_screen", "description": "Lock the Windows workstation"}, 1)]
 
-    if t.startswith("run command ") or t.startswith("powershell ") or t.startswith("exec "):
-        cmd = re.sub(r"^(run command|powershell|exec)\s+", "", raw, flags=re.IGNORECASE).strip()
-        return [_normalize_step({"tool": "run_command", "description": f"Run command: {cmd}", "params": {"command": cmd}}, 1)]
-
     if t.startswith("close ") or t.startswith("kill "):
-        proc = re.sub(r"^(close|kill)\s+", "", raw, flags=re.IGNORECASE).strip()
+        proc = re.sub(r"^(close|kill)\s+", "", raw, flags=re.IGNORECASE).strip().rstrip(".!?")
         return [_normalize_step({"tool": "close_application", "description": f"Close application '{proc}'", "params": {"processName": proc}}, 1)]
 
     if t.startswith("open ") or t.startswith("launch "):
@@ -169,13 +340,30 @@ async def _call_single_provider(
     if p == "gemini":
         if not api_key:
             raise ValueError("Gemini API key is missing.")
-        mdl = model or "gemini-2.0-flash"
+        mdl = model or "gemini-2.5-flash"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
         transcript = "\n".join(f"{m['role']}: {m['content']}" for m in messages[-8:])
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": transcript}]}],
+            "tools": [{"functionDeclarations": build_gemini_tool_declarations()}],
+        }
         async with httpx.AsyncClient(timeout=20.0) as client:
-            res = await client.post(url, json={"contents": [{"role": "user", "parts": [{"text": f"{system_prompt}\n\n{transcript}"}]}]})
+            res = await client.post(url, json=payload)
             res.raise_for_status()
-            return res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            parts = res.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            fn_calls = [
+                {
+                    "tool": pt["functionCall"].get("name", ""),
+                    "params": pt["functionCall"].get("args") if isinstance(pt["functionCall"].get("args"), dict) else {},
+                    "description": f"Run {pt['functionCall'].get('name', '')}",
+                }
+                for pt in parts
+                if isinstance(pt, dict) and isinstance(pt.get("functionCall"), dict)
+            ]
+            if fn_calls:
+                return f"```json\n{json.dumps({'tool_calls': fn_calls})}\n```"
+            return " ".join(str(pt.get("text", "")).strip() for pt in parts if isinstance(pt, dict) and pt.get("text")).strip()
 
     if p in ("openai", "openrouter"):
         if not api_key:
@@ -224,35 +412,39 @@ async def _call_single_provider(
     return _builtin_reply(messages[-1]["content"] if messages else "")
 
 
-def _builtin_reply(user_text: str) -> str:
+def _builtin_reply(user_text: str, lang: str = "en") -> str:
     clean = _strip_wake_word(user_text)
     lower = clean.lower()
 
-    if any(k in lower for k in ("how are you", "how's it going", "how are things")):
-        return "I'm doing great! What can I help you with today?"
-    if lower in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening"):
-        return "Hey! I'm here and ready. What do you need?"
+    if any(k in lower for k in ("how are you", "how's it going", "how are things", "ela unnav", "ela unnaru")) or "ఎలా ఉన్నారు" in clean or "ఎలా ఉన్నావ్" in clean:
+        return get_phrase("greeting", lang)
+    if lower in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening", "namaste", "నమస్కారం"):
+        return get_phrase("ready", lang)
     if "who are you" in lower or "what is your name" in lower:
-        return "I'm Aura, your personal desktop assistant. I can chat by voice, run tasks, manage apps and files with your permission, and keep an eye on system health."
+        return "I'm Aura, your desktop AI companion. I stay ready for voice conversations, manage approved apps and files, keep memories synced with OneDrive, and monitor system health."
     if "what can you do" in lower or lower == "help":
-        return "I can open apps and websites, check battery or system performance, find files, create folders, take screenshots, remember preferences, and monitor backend health."
-    if "time" in lower and "date" not in lower:
-        return f"It's {time.strftime('%I:%M %p').lstrip('0')}."
+        return "I can chat in English or Telugu, open apps and websites, check battery or system health, find files, create folders, take screenshots, sync memories to OneDrive, and run multi-step tasks."
+    if ("time" in lower and "date" not in lower) or "samayam" in lower or "సమయం" in clean:
+        now_str = time.strftime("%I:%M %p").lstrip("0")
+        return f"ఇప్పుడు సమయం {now_str}." if lang == "te" else f"It's {now_str}."
     if "date" in lower or "today" in lower:
-        return f"Today is {time.strftime('%A, %B %d, %Y')}."
-    if "battery" in lower:
+        date_str = time.strftime("%A, %B %d, %Y")
+        return f"ఈరోజు {date_str}." if lang == "te" else f"Today is {date_str}."
+    if "battery" in lower or "బ్యాటరీ" in clean:
         bat = get_battery_status()
         if bat and bat.get("percent") is not None:
             plugged = " and plugged in" if bat.get("pluggedIn") else ""
+            if lang == "te":
+                return f"మీ బ్యాటరీ {bat['percent']} శాతం ఉంది."
             return f"Your battery is currently at {bat['percent']} percent{plugged}."
         return "I couldn't read a battery sensor on this device."
-    if "thank" in lower:
-        return "Anytime! Let me know if you need anything else."
-    if "joke" in lower:
-        return "Why do programmers prefer dark mode? Because light attracts bugs."
+    if "thank" in lower or "dhanyavada" in lower or "ధన్యవాదాలు" in clean:
+        return get_phrase("thanks", lang)
     if "why isn't" in lower or "not working" in lower or "error" in lower:
-        return "I can check the health logs and diagnostics for you. Open Device Control to inspect incidents, or ask me to run a system check."
-    return f"Got it. I heard \"{clean}\". You can connect a cloud LLM or Ollama in Settings for open-ended reasoning, or ask me to open apps, check battery, find files, or run diagnostics."
+        return "I can check the health logs and diagnostics for you. Open Settings → Self-Healing to review incidents."
+    if lang == "te":
+        return f"మీరు \"{clean}\" అని చెప్పారు. నేను యాప్స్ ఓపెన్ చేయగలను, బ్యాటరీ చెక్ చేయగలను, లేదా సెట్టింగ్స్‌లో AI ప్రొవైడర్ కనెక్ట్ చేయండి."
+    return f"Got it. I heard \"{clean}\". Connect a cloud LLM or Ollama in Settings for open-ended reasoning, or ask me to open apps, check battery, find files, or run diagnostics."
 
 
 def detect_memory_hint(user_text: str) -> Optional[Dict[str, str]]:
@@ -280,7 +472,10 @@ async def generate_chat_turn(
     model: str = "",
     fallback_provider: str = "builtin",
     fallback_model: str = "",
+    fallback_api_key: Optional[str] = None,
     ollama_url: str = "http://localhost:11434",
+    preferred_language: str = "auto",
+    force_llm: bool = False,
 ) -> Dict[str, Any]:
     last_user = ""
     for m in reversed(messages):
@@ -288,43 +483,89 @@ async def generate_chat_turn(
             last_user = m["content"]
             break
 
-    # Check if this is an actionable desktop command or multi-step task
-    steps = plan_from_text(last_user)
+    lang = detect_language(last_user, preferred=preferred_language)
+    mixed = is_mixed_language(last_user)
+    emotion.update_from_user_text(last_user)
+
+    # Check if this is an actionable desktop command or multi-step task (skipped when force_llm=True)
+    steps = [] if force_llm else plan_from_text(last_user)
     if steps:
         if len(steps) == 1:
-            spoken = f"Got it — {steps[0]['description'].lower()}."
+            spoken = (
+                f"సరే — {steps[0]['description']}."
+                if lang == "te" and not mixed
+                else f"Got it — {steps[0]['description'].lower()}."
+            )
             mode = "tool"
         else:
-            spoken = f"I've put together a {len(steps)}-step plan for that."
+            spoken = (
+                f"{len(steps)} దశల ప్లాన్ సిద్ధం చేశాను."
+                if lang == "te" and not mixed
+                else f"I've put together a {len(steps)}-step plan for that."
+            )
             mode = "task"
         return {
             "content": spoken,
             "mode": mode,
             "steps": steps,
+            "language": lang,
+            "mixedLanguage": mixed,
             "provider": "router",
             "fallbackUsed": False,
         }
 
     # Memory hint ("remember that ...")
-    mem_hint = detect_memory_hint(last_user)
+    mem_hint = None if force_llm else detect_memory_hint(last_user)
     if mem_hint:
         return {
             "content": f"I'll remember that: {mem_hint['key']} — {mem_hint['value']}.",
             "mode": "memory",
             "steps": [],
+            "language": lang,
             "memoryHint": mem_hint,
             "provider": "router",
             "fallbackUsed": False,
         }
 
-    sys_prompt = SYSTEM_PROMPT + _format_memories_context(memories)
+    lang_instruction = (
+        "\nRespond concisely in natural Telugu (తెలుగు) unless the user uses English."
+        if lang == "te" and not mixed
+        else ("\nThe user mixes English and Telugu; respond naturally and concisely." if mixed else "")
+    )
+    sys_prompt = build_character_system_prompt() + lang_instruction + _format_memories_context(memories)
     primary = (provider or "builtin").lower()
     fallback = (fallback_provider or "builtin").lower()
 
     if primary != "builtin":
         try:
-            reply = await _call_single_provider(primary, model, api_key, ollama_url, messages, sys_prompt)
-            return {"content": reply, "mode": "chat", "steps": [], "provider": primary, "fallbackUsed": False}
+            raw_reply = await _call_single_provider(primary, model, api_key, ollama_url, messages, sys_prompt)
+            tc_steps = _extract_validated_tool_calls(raw_reply)
+            if tc_steps:
+                if len(tc_steps) == 1:
+                    spoken = (
+                        f"సరే — {tc_steps[0]['description']}."
+                        if lang == "te" and not mixed
+                        else f"Got it — {tc_steps[0]['description'].lower()}."
+                    )
+                    mode = "tool"
+                else:
+                    spoken = (
+                        f"{len(tc_steps)} దశల ప్లాన్ సిద్ధం చేశాను."
+                        if lang == "te" and not mixed
+                        else f"I've put together a {len(tc_steps)}-step plan for that."
+                    )
+                    mode = "task"
+                return {
+                    "content": spoken,
+                    "mode": mode,
+                    "steps": tc_steps,
+                    "language": lang,
+                    "mixedLanguage": mixed,
+                    "provider": primary,
+                    "fallbackUsed": False,
+                }
+            parsed = parse_and_strip_prosody(raw_reply)
+            return {"content": parsed["text"], "prosody": parsed["prosody"], "emotion": parsed["emotion"], "mode": "chat", "steps": [], "language": lang, "mixedLanguage": mixed, "provider": primary, "fallbackUsed": False}
         except Exception as exc:
             log_event("WARNING", f"Primary AI provider '{primary}' failed: {exc}", "ai_brain")
             record_incident(
@@ -336,26 +577,137 @@ async def generate_chat_turn(
                 details=str(exc),
             )
             if fallback != "builtin" and fallback != primary:
-                try:
-                    reply = await _call_single_provider(fallback, fallback_model, api_key, ollama_url, messages, sys_prompt)
-                    return {"content": reply, "mode": "chat", "steps": [], "provider": fallback, "fallbackUsed": True}
-                except Exception as exc2:
-                    log_event("ERROR", f"Fallback AI provider '{fallback}' failed: {exc2}", "ai_brain")
+                # Never reuse primary cloud provider's API key for fallback
+                fb_requires_key = fallback in ("gemini", "openai", "openrouter", "anthropic")
+                if fb_requires_key and api_key and fallback_api_key and fallback_api_key.strip() == api_key.strip():
+                    record_audit(
+                        "provider_fallback",
+                        "READ",
+                        {"primary": primary, "fallback": fallback},
+                        False,
+                        "fallback_key_reused",
+                        {"warning": "Fallback API key matches primary API key; fallback disabled."},
+                    )
+                    log_event("WARNING", f"Skipping fallback provider '{fallback}': fallback key matches primary key.", "ai_brain")
+                elif not fb_requires_key or fallback_api_key:
+                    try:
+                        reply = await _call_single_provider(
+                            fallback,
+                            fallback_model,
+                            fallback_api_key if fb_requires_key else None,
+                            ollama_url,
+                            messages,
+                            sys_prompt,
+                        )
+                        return {"content": reply, "mode": "chat", "steps": [], "language": lang, "mixedLanguage": mixed, "provider": fallback, "fallbackUsed": True}
+                    except Exception as exc2:
+                        log_event("ERROR", f"Fallback AI provider '{fallback}' failed: {exc2}", "ai_brain")
+                else:
+                    log_event("WARNING", f"Skipping fallback provider '{fallback}': no dedicated fallback API key supplied.", "ai_brain")
             return {
-                "content": _builtin_reply(last_user),
+                "content": _builtin_reply(last_user, lang=lang),
                 "mode": "chat",
                 "steps": [],
+                "language": lang,
+                "mixedLanguage": mixed,
                 "provider": "builtin",
                 "fallbackUsed": True,
             }
 
     return {
-        "content": _builtin_reply(last_user),
+        "content": _builtin_reply(last_user, lang=lang),
         "mode": "chat",
         "steps": [],
+        "language": lang,
+        "mixedLanguage": mixed,
         "provider": "builtin",
         "fallbackUsed": False,
     }
+
+
+async def stream_chat_tokens(
+    messages: List[Dict[str, str]],
+    memories: List[Dict[str, Any]],
+    provider: str = "ollama",
+    api_key: Optional[str] = None,
+    model: str = "",
+    fallback_provider: str = "builtin",
+    fallback_model: str = "",
+    fallback_api_key: Optional[str] = None,
+    ollama_url: str = "http://127.0.0.1:11434",
+    preferred_language: str = "auto",
+) -> AsyncIterator[Dict[str, Any]]:
+    """Stream SSE token events from local Ollama, falling back gracefully on error or non-streaming providers."""
+    last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+    lang = detect_language(last_user, preferred=preferred_language)
+    mixed = is_mixed_language(last_user)
+    emotion.update_from_user_text(last_user)
+
+    # Actionable desktop commands return immediately as a single meta+done turn
+    steps = plan_from_text(last_user)
+    if steps:
+        mode = "tool" if len(steps) == 1 else "task"
+        spoken = f"Got it — {steps[0]['description'].lower()}." if len(steps) == 1 else f"I've put together a {len(steps)}-step plan for that."
+        yield {"type": "meta", "mode": mode, "steps": steps, "provider": "router", "fallbackUsed": False, "language": lang}
+        yield {"type": "token", "text": spoken}
+        yield {"type": "done", "content": spoken, "provider": "router", "fallbackUsed": False}
+        return
+
+    lang_instruction = (
+        "\nRespond concisely in natural Telugu (తెలుగు) unless the user uses English."
+        if lang == "te" and not mixed
+        else ("\nThe user mixes English and Telugu; respond naturally and concisely." if mixed else "")
+    )
+    sys_prompt = build_character_system_prompt() + lang_instruction + _format_memories_context(memories)
+    primary = (provider or "ollama").lower()
+
+    if primary == "ollama":
+        yield {"type": "meta", "mode": "chat", "steps": [], "provider": "ollama", "fallbackUsed": False, "language": lang}
+        collected: List[str] = []
+        try:
+            async for token in stream_ollama_chat(messages, model, sys_prompt, ollama_url):
+                collected.append(token)
+                yield {"type": "token", "text": token}
+            parsed = parse_and_strip_prosody("".join(collected))
+            yield {
+                "type": "done",
+                "content": parsed["text"],
+                "prosody": parsed["prosody"],
+                "emotion": parsed["emotion"],
+                "provider": "ollama",
+                "fallbackUsed": False,
+            }
+            return
+        except Exception as exc:
+            log_event("WARNING", f"Ollama stream failed: {exc}", "ai_brain")
+            record_incident(
+                component="ai_provider",
+                severity=classify_severity(str(exc)),
+                message=f"Ollama stream failed; falling back to '{fallback_provider}'.",
+                recovery_action="stream_fallback",
+                recovered=True,
+                details=str(exc),
+            )
+
+    turn = await generate_chat_turn(
+        messages=messages,
+        memories=memories,
+        provider=fallback_provider if primary == "ollama" else primary,
+        api_key=fallback_api_key if primary == "ollama" else api_key,
+        model=fallback_model if primary == "ollama" else model,
+        fallback_provider="builtin",
+        fallback_model="",
+        fallback_api_key=None,
+        ollama_url=ollama_url,
+        preferred_language=preferred_language,
+    )
+    text = turn.get("content", "")
+    fb_used = True if primary == "ollama" else bool(turn.get("fallbackUsed", False))
+    yield {"type": "meta", "mode": turn.get("mode", "chat"), "steps": turn.get("steps", []), "provider": turn.get("provider", "builtin"), "fallbackUsed": fb_used, "language": lang}
+    if text:
+        for chunk in re.findall(r"\S+\s*", text):
+            yield {"type": "token", "text": chunk}
+    yield {"type": "done", "content": text, "provider": turn.get("provider", "builtin"), "fallbackUsed": fb_used}
 
 
 async def synthesize_llm_plan(
@@ -364,6 +716,9 @@ async def synthesize_llm_plan(
     api_key: Optional[str] = None,
     model: str = "",
     ollama_url: str = "http://localhost:11434",
+    fallback_provider: str = "builtin",
+    fallback_model: str = "",
+    fallback_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     direct = plan_from_text(task)
     if direct:
@@ -387,15 +742,30 @@ async def synthesize_llm_plan(
         f"{tool_list}\n"
         "Return ONLY a JSON array of objects with keys: tool, description, params."
     )
+
+    def _parse_steps(raw_text: str) -> List[Dict[str, Any]]:
+        match = re.search(r"\[.*\]", raw_text or "", re.DOTALL)
+        if not match:
+            return []
+        arr = json.loads(match.group(0))
+        return [_normalize_step(x, i) for i, x in enumerate(arr[:4], 1) if isinstance(x, dict) and x.get("tool") in TOOL_REGISTRY]
+
     try:
         raw = await _call_single_provider(p, model, api_key, ollama_url, [{"role": "user", "content": task}], prompt)
-        match = re.search(r"\[.*\]", raw, re.DOTALL)
-        if match:
-            arr = json.loads(match.group(0))
-            valid = [_normalize_step(x, i) for i, x in enumerate(arr[:4], 1) if isinstance(x, dict) and x.get("tool") in TOOL_REGISTRY]
-            if valid:
-                return {"planner": "llm", "steps": valid}
+        valid = _parse_steps(raw)
+        if valid:
+            return {"planner": "ollama" if p == "ollama" else "llm", "steps": valid}
     except Exception as exc:
         log_event("WARNING", f"LLM planner failed ({p}): {exc}", "ai_brain")
+        fb = (fallback_provider or "builtin").lower()
+        # Only fall back from local Ollama to cloud when explicitly configured with its own key
+        if p == "ollama" and fb != "builtin" and fb != "ollama" and fallback_api_key:
+            try:
+                raw_fb = await _call_single_provider(fb, fallback_model, fallback_api_key, ollama_url, [{"role": "user", "content": task}], prompt)
+                valid_fb = _parse_steps(raw_fb)
+                if valid_fb:
+                    return {"planner": f"fallback:{fb}", "steps": valid_fb}
+            except Exception as exc2:
+                log_event("ERROR", f"Fallback planner failed ({fb}): {exc2}", "ai_brain")
 
     return {"planner": "heuristic", "steps": [_normalize_step({"tool": "system_diagnostics", "description": "Check system status"}, 1)]}

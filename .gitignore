@@ -22,6 +22,10 @@ __pycache__/
 *.db-wal
 *.db-shm
 artifacts/
+release/
+resources/python/
+build/*
+!build/installer.nsh
 
 # Logs
 logs

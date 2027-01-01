@@ -1,14 +1,21 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Synchronously provide dynamic backend handshake config (apiBase, token, port, paths)
+const auraConfig = ipcRenderer.sendSync('aura:get-config-sync');
+
+contextBridge.exposeInMainWorld('auraConfig', auraConfig);
+
 contextBridge.exposeInMainWorld('auraDesktop', {
   isDesktop: true,
   getSessionToken: () => ipcRenderer.invoke('aura:get-session-token'),
-  setOverlayMode: (enabled) => ipcRenderer.invoke('aura:set-overlay-mode', enabled),
-  setIgnoreMouseEvents: (ignore) => ipcRenderer.send('aura:set-ignore-mouse', ignore),
+  getDiagnostics: () => ipcRenderer.invoke('aura:get-diagnostics'),
+  markFirstRunComplete: () => ipcRenderer.invoke('aura:mark-first-run-complete'),
+  setViewMode: (mode) => ipcRenderer.send('aura:set-view-mode', mode),
+  setSystemOption: (key, value) => ipcRenderer.send('aura:set-system-option', key, value),
   windowControl: (action) => ipcRenderer.send('aura:window-control', action),
-  onOverlayModeChanged: (callback) => {
-    const handler = (_event, enabled) => callback(enabled);
-    ipcRenderer.on('aura:overlay-changed', handler);
-    return () => ipcRenderer.removeListener('aura:overlay-changed', handler);
+  onEvent: (callback) => {
+    const handler = (_event, eventName) => callback(eventName);
+    ipcRenderer.on('aura:event', handler);
+    return () => ipcRenderer.removeListener('aura:event', handler);
   },
 });

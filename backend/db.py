@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -17,6 +18,7 @@ _CONN: Optional[sqlite3.Connection] = None
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "theme": "dark",
+    "uiMode": "workspace",
     "voiceEnabled": True,
     "voiceName": "",
     "voiceRate": 1.0,
@@ -26,12 +28,37 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "wakeWordEnabled": False,
     "wakeWordPhrase": "hey aura",
     "memoryEnabled": True,
+    "language": "auto",
+    "speechLocale": "en-IN",
+    "autoDetectLanguage": True,
     "provider": "builtin",
     "model": "aura-local",
     "fallbackProvider": "builtin",
     "fallbackModel": "aura-local",
     "ollamaUrl": "http://localhost:11434",
+    "autoStartOllama": False,
     "autoConfirmControl": False,
+    "maxConcurrentTasks": 3,
+    "autonomyL4Unlocked": False,
+    "skipAdminConfirmationsInElevated": False,
+    "personality": {
+        "warmth": 0.7,
+        "formality": 0.4,
+        "humour": 0.3,
+        "energy": 0.6,
+        "verbosity": 0.5,
+    },
+    "companionSize": 1.0,
+    "alwaysOnTop": True,
+    "clickThrough": False,
+    "startWithWindows": False,
+    "proactiveNotifications": True,
+    "autoSyncOneDrive": True,
+    "auth_enabled": False,
+    "dailyDeviceScan": False,
+    "scanAlertMinSeverity": "medium",
+    "sttEngine": "auto",
+    "sttModelSize": "base",
 }
 
 
@@ -43,6 +70,7 @@ def get_conn() -> sqlite3.Connection:
             _CONN = sqlite3.connect(str(DB_PATH), check_same_thread=False)
             _CONN.row_factory = sqlite3.Row
             _CONN.execute("PRAGMA journal_mode=WAL;")
+            _CONN.execute("PRAGMA busy_timeout=5000;")
             _CONN.execute("PRAGMA foreign_keys=ON;")
             _init_schema(_CONN)
         return _CONN
@@ -143,7 +171,102 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             key TEXT PRIMARY KEY,
             value_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS task_queue (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            instruction TEXT NOT NULL,
+            schedule TEXT,
+            autonomy_level INTEGER NOT NULL DEFAULT 1 CHECK (autonomy_level BETWEEN 1 AND 4),
+            budget_json TEXT NOT NULL DEFAULT '{}',
+            state TEXT NOT NULL DEFAULT 'pending',
+            plan_json TEXT,
+            report_json TEXT,
+            next_fire_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            started_at DATETIME,
+            finished_at DATETIME,
+            armed INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS task_steps (
+            id INTEGER PRIMARY KEY,
+            task_id INTEGER REFERENCES task_queue(id) ON DELETE CASCADE,
+            step_index INTEGER,
+            tool TEXT,
+            args_json TEXT,
+            state TEXT,
+            result_json TEXT,
+            started_at DATETIME,
+            finished_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_index);
+
+        CREATE TABLE IF NOT EXISTS emotion_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            valence REAL NOT NULL DEFAULT 0.0,
+            arousal REAL NOT NULL DEFAULT 0.35,
+            dominance REAL NOT NULL DEFAULT 0.55,
+            label TEXT NOT NULL DEFAULT 'neutral',
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            salt TEXT NOT NULL,
+            kdf_iterations INTEGER NOT NULL DEFAULT 200000,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            last_login_at DATETIME
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS system_scans (
+            id TEXT PRIMARY KEY,
+            categories_json TEXT NOT NULL DEFAULT '[]',
+            findings_json TEXT NOT NULL DEFAULT '[]',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS finding_dismissals (
+            finding_id TEXT PRIMARY KEY,
+            snooze_until REAL NOT NULL,
+            reason TEXT DEFAULT '',
+            dismissed_at REAL NOT NULL
+        );
         """
+    )
+    # Safe additive migrations for existing databases
+    conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    if "task_id" not in conv_cols:
+        conn.execute("ALTER TABLE conversations ADD COLUMN task_id INTEGER")
+    mem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    if "task_id" not in mem_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN task_id INTEGER")
+    aud_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
+    if "task_id" not in aud_cols:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN task_id TEXT")
+    if "autonomy_level" not in aud_cols:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN autonomy_level INTEGER")
+    if "elevated" not in aud_cols:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN elevated INTEGER NOT NULL DEFAULT 0")
+    if "duration_ms" not in aud_cols:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN duration_ms REAL")
+    tq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(task_queue)").fetchall()}
+    if "next_fire_at" not in tq_cols:
+        conn.execute("ALTER TABLE task_queue ADD COLUMN next_fire_at DATETIME")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_index)")
+    conn.execute(
+        "INSERT OR IGNORE INTO emotion_state (id, valence, arousal, dominance, label, updated_at) VALUES (1, 0.0, 0.35, 0.55, 'neutral', ?)",
+        (time.time(),),
     )
     conn.commit()
 
@@ -186,18 +309,18 @@ def update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 # -----------------------------------------------------------------------------
 # Conversations & Messages
 # -----------------------------------------------------------------------------
-def create_conversation(title: str = "New conversation") -> Dict[str, Any]:
+def create_conversation(title: str = "New conversation", task_id: Optional[int] = None) -> Dict[str, Any]:
     cid = f"conv_{uuid.uuid4().hex[:10]}"
     now = time.time()
     clean_title = (title or "New conversation").strip()[:80]
     with _LOCK:
         conn = get_conn()
         conn.execute(
-            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (cid, clean_title, now, now),
+            "INSERT INTO conversations (id, title, created_at, updated_at, task_id) VALUES (?, ?, ?, ?, ?)",
+            (cid, clean_title, now, now, task_id),
         )
         conn.commit()
-    return {"id": cid, "title": clean_title, "created_at": now, "updated_at": now}
+    return {"id": cid, "title": clean_title, "task_id": task_id, "created_at": now, "updated_at": now}
 
 
 def list_conversations(limit: int = 50) -> List[Dict[str, Any]]:
@@ -306,7 +429,7 @@ def clear_all_conversations() -> int:
 # Memories
 # -----------------------------------------------------------------------------
 def list_memories(category: Optional[str] = None, query: Optional[str] = None) -> List[Dict[str, Any]]:
-    sql = "SELECT id, category, key, value, source, created_at, updated_at FROM memories WHERE 1=1"
+    sql = "SELECT id, category, key, value, source, task_id, created_at, updated_at FROM memories WHERE 1=1"
     params: List[Any] = []
     if category:
         sql += " AND category = ?"
@@ -451,18 +574,27 @@ def list_tasks(limit: int = 50) -> List[Dict[str, Any]]:
 # -----------------------------------------------------------------------------
 # Audit Logs
 # -----------------------------------------------------------------------------
+_SECRET_KEY_TOKENS = ("apikey", "api_key", "token", "password", "secret", "authorization", "bearer", "cookie")
+_SECRET_VALUE_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}|Bearer\s+[A-Za-z0-9._\-]{8,}|ghp_[0-9A-Za-z]{20,})",
+    re.IGNORECASE,
+)
+
+
 def _redact_sensitive(obj: Any) -> Any:
     if isinstance(obj, dict):
         redacted = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if any(tok in kl for tok in ("apikey", "api_key", "token", "password", "secret")):
+            if any(tok in kl for tok in _SECRET_KEY_TOKENS):
                 redacted[k] = "[REDACTED]"
             else:
                 redacted[k] = _redact_sensitive(v)
         return redacted
     if isinstance(obj, list):
         return [_redact_sensitive(x) for x in obj]
+    if isinstance(obj, str) and _SECRET_VALUE_RE.search(obj):
+        return _SECRET_VALUE_RE.sub("[REDACTED]", obj)
     return obj
 
 
@@ -473,20 +605,26 @@ def record_audit(
     confirmed: bool,
     status: str,
     result: Any,
+    task_id: Optional[Any] = None,
+    autonomy_level: Optional[int] = None,
+    duration_ms: Optional[float] = None,
 ) -> Dict[str, Any]:
     aid = f"aud_{uuid.uuid4().hex[:10]}"
     now = time.time()
     p_json = json.dumps(_redact_sensitive(params))[:2000]
     r_json = json.dumps(_redact_sensitive(result), default=str)[:4000]
+    tid_str = str(task_id) if task_id is not None else None
+    elevated = 1 if os.environ.get("AURA_ELEVATED") == "1" else 0
+    dur = round(float(duration_ms), 2) if duration_ms is not None else None
     with _LOCK:
         conn = get_conn()
         conn.execute(
-            "INSERT INTO audit_logs (id, tool, permission, params_json, confirmed, status, result_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (aid, tool, permission, p_json, 1 if confirmed else 0, status, r_json, now),
+            "INSERT INTO audit_logs (id, tool, permission, params_json, confirmed, status, result_json, created_at, task_id, autonomy_level, elevated, duration_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (aid, tool, permission, p_json, 1 if confirmed else 0, status, r_json, now, tid_str, autonomy_level, elevated, dur),
         )
         conn.commit()
-    return {"id": aid, "tool": tool, "permission": permission, "status": status, "created_at": now}
+    return {"id": aid, "tool": tool, "permission": permission, "status": status, "task_id": tid_str, "autonomy_level": autonomy_level, "elevated": elevated, "duration_ms": dur, "created_at": now}
 
 
 def list_audit_logs(limit: int = 80) -> List[Dict[str, Any]]:
@@ -554,3 +692,201 @@ def list_incidents(limit: int = 50) -> List[Dict[str, Any]]:
         item["recovered"] = bool(item["recovered"])
         out.append(item)
     return out
+
+
+# -----------------------------------------------------------------------------
+# Persistent Task Assignment Queue (v3.8)
+# -----------------------------------------------------------------------------
+def _decode_queue_row(row: sqlite3.Row) -> Dict[str, Any]:
+    item = dict(row)
+    item["armed"] = bool(item.get("armed"))
+    for field, target, default in (
+        ("budget_json", "budget", {}),
+        ("plan_json", "plan", []),
+        ("report_json", "report", None),
+    ):
+        raw = item.get(field)
+        try:
+            item[target] = json.loads(raw) if raw else default
+        except Exception:
+            item[target] = default
+    return item
+
+
+def _decode_step_row(row: sqlite3.Row) -> Dict[str, Any]:
+    item = dict(row)
+    try:
+        item["args"] = json.loads(item["args_json"]) if item.get("args_json") else {}
+    except Exception:
+        item["args"] = {}
+    try:
+        item["result"] = json.loads(item["result_json"]) if item.get("result_json") else None
+    except Exception:
+        item["result"] = None
+    return item
+
+
+def create_queued_task(
+    title: str,
+    instruction: str,
+    schedule: Optional[str] = None,
+    autonomy_level: int = 1,
+    budget: Optional[Dict[str, Any]] = None,
+    plan: Optional[List[Dict[str, Any]]] = None,
+    armed: bool = False,
+    state: str = "pending",
+    next_fire_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    level = max(1, min(4, int(autonomy_level)))
+    clean_budget = budget or {"max_seconds": 600, "max_admin_calls": 0}
+    clean_plan = plan or []
+    with _LOCK:
+        conn = get_conn()
+        cur = conn.execute(
+            """
+            INSERT INTO task_queue (title, instruction, schedule, autonomy_level, budget_json, state, plan_json, armed, next_fire_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                title.strip()[:200],
+                instruction.strip()[:2000],
+                schedule.strip() if schedule else None,
+                level,
+                json.dumps(clean_budget),
+                state,
+                json.dumps(clean_plan),
+                1 if armed else 0,
+                next_fire_at,
+            ),
+        )
+        task_id = cur.lastrowid
+        for idx, step in enumerate(clean_plan):
+            conn.execute(
+                """
+                INSERT INTO task_steps (task_id, step_index, tool, args_json, state)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    idx,
+                    str(step.get("tool", "")),
+                    json.dumps(step.get("params") or step.get("args") or {}),
+                    "pending",
+                ),
+            )
+        conn.commit()
+    return get_queued_task(int(task_id))  # type: ignore[return-value]
+
+
+def get_queued_task(task_id: int) -> Optional[Dict[str, Any]]:
+    with _LOCK:
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM task_queue WHERE id = ?", (int(task_id),)).fetchone()
+        if not row:
+            return None
+        task = _decode_queue_row(row)
+        steps = conn.execute(
+            "SELECT * FROM task_steps WHERE task_id = ? ORDER BY step_index ASC, id ASC",
+            (int(task_id),),
+        ).fetchall()
+        task["steps"] = [_decode_step_row(s) for s in steps]
+        return task
+
+
+def list_queued_tasks(limit: int = 50) -> List[Dict[str, Any]]:
+    with _LOCK:
+        conn = get_conn()
+        rows = conn.execute(
+            "SELECT * FROM task_queue ORDER BY id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        out = []
+        for r in rows:
+            t = _decode_queue_row(r)
+            steps = conn.execute(
+                "SELECT * FROM task_steps WHERE task_id = ? ORDER BY step_index ASC, id ASC",
+                (t["id"],),
+            ).fetchall()
+            t["steps"] = [_decode_step_row(s) for s in steps]
+            out.append(t)
+        return out
+
+
+def update_queued_task(task_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
+    allowed = {"title", "instruction", "schedule", "autonomy_level", "budget_json", "state", "plan_json", "report_json", "started_at", "finished_at", "armed", "next_fire_at"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_queued_task(task_id)
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [int(task_id)]
+    with _LOCK:
+        conn = get_conn()
+        conn.execute(f"UPDATE task_queue SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
+    return get_queued_task(task_id)
+
+
+def update_task_step(step_id: int, **fields: Any) -> None:
+    allowed = {"state", "result_json", "started_at", "finished_at"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [int(step_id)]
+    with _LOCK:
+        conn = get_conn()
+        conn.execute(f"UPDATE task_steps SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
+
+
+def delete_queued_task(task_id: int) -> bool:
+    with _LOCK:
+        conn = get_conn()
+        cur = conn.execute("DELETE FROM task_queue WHERE id = ?", (int(task_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def recover_interrupted_tasks() -> int:
+    """Pause any tasks left in 'running' state after an unclean shutdown/restart.
+
+    Tasks in 'waiting_confirmation' remain awaiting explicit user approval/denial so
+    no side effects execute silently across restarts.
+    """
+    with _LOCK:
+        conn = get_conn()
+        cur = conn.execute("UPDATE task_queue SET state = 'paused' WHERE state = 'running'")
+        conn.execute("UPDATE task_steps SET state = 'pending' WHERE state = 'running'")
+        conn.commit()
+        return cur.rowcount
+
+
+# -----------------------------------------------------------------------------
+# Emotion State Persistence (v4.0 Module C)
+# -----------------------------------------------------------------------------
+def get_emotion_row() -> Dict[str, Any]:
+    with _LOCK:
+        row = get_conn().execute("SELECT * FROM emotion_state WHERE id = 1").fetchone()
+    if not row:
+        return {"id": 1, "valence": 0.0, "arousal": 0.35, "dominance": 0.55, "label": "neutral", "updated_at": time.time()}
+    return dict(row)
+
+
+def save_emotion_row(valence: float, arousal: float, dominance: float, label: str) -> Dict[str, Any]:
+    now = time.time()
+    with _LOCK:
+        conn = get_conn()
+        conn.execute(
+            """
+            INSERT INTO emotion_state (id, valence, arousal, dominance, label, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                valence=excluded.valence,
+                arousal=excluded.arousal,
+                dominance=excluded.dominance,
+                label=excluded.label,
+                updated_at=excluded.updated_at
+            """,
+            (float(valence), float(arousal), float(dominance), str(label), now),
+        )
+        conn.commit()
+    return {"id": 1, "valence": float(valence), "arousal": float(arousal), "dominance": float(dominance), "label": str(label), "updated_at": now}

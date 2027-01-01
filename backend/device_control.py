@@ -18,6 +18,13 @@ except ImportError:
     psutil = None
 
 IS_WINDOWS = platform.system().lower() == "windows"
+_ENV_DATA_DIR = os.environ.get("AURA_DATA_DIR", "").strip()
+ARTIFACTS_DIR = Path(
+    os.environ.get(
+        "AURA_ARTIFACTS_DIR",
+        (Path(_ENV_DATA_DIR) / "artifacts") if _ENV_DATA_DIR else (Path(__file__).resolve().parent.parent / "artifacts"),
+    )
+).resolve()
 
 # Emergency STOP event checked before every operation and multi-step stage
 EMERGENCY_STOP = threading.Event()
@@ -519,20 +526,28 @@ def launch_application(app_name: str, args: Optional[List[str]] = None) -> Dict[
 
 
 def terminate_application(process_name: str) -> Dict[str, Any]:
-    name = process_name.strip()
+    name = str(process_name).strip()
     if not name:
-        return {"status": "INVALID", "error": "Process name is required."}
-    if IS_WINDOWS and not name.lower().endswith(".exe"):
-        name = f"{name}.exe"
-    if IS_WINDOWS:
-        res = subprocess.run(["taskkill", "/IM", name, "/F"], capture_output=True, text=True, timeout=10)
+        return {"status": "INVALID", "error": "Process name or PID is required."}
+    if not IS_WINDOWS:
+        return {"status": "UNSUPPORTED", "error": "Process termination only implemented for Windows."}
+    if name.isdigit():
+        res = subprocess.run(["taskkill", "/PID", name, "/F"], capture_output=True, text=True, timeout=10)
         return {
             "status": "TERMINATED" if res.returncode == 0 else "FAILED",
-            "processName": name,
+            "pid": int(name),
             "stdout": res.stdout.strip(),
             "stderr": res.stderr.strip(),
         }
-    return {"status": "UNSUPPORTED", "error": "Process termination only implemented for Windows."}
+    if not name.lower().endswith(".exe"):
+        name = f"{name}.exe"
+    res = subprocess.run(["taskkill", "/IM", name, "/F"], capture_output=True, text=True, timeout=10)
+    return {
+        "status": "TERMINATED" if res.returncode == 0 else "FAILED",
+        "processName": name,
+        "stdout": res.stdout.strip(),
+        "stderr": res.stderr.strip(),
+    }
 
 
 def _resolve_folder(location: Optional[str]) -> Path:
@@ -674,7 +689,7 @@ def write_clipboard_text(text: str) -> Dict[str, Any]:
 
 
 def capture_screenshot(filename: Optional[str] = None) -> Dict[str, Any]:
-    out_dir = Path.cwd() / "artifacts" / "screenshots"
+    out_dir = ARTIFACTS_DIR / "screenshots"
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_name = os.path.basename(filename) if filename else f"aura_screen_{int(time.time())}.png"
     if not safe_name.lower().endswith(".png"):
@@ -682,17 +697,18 @@ def capture_screenshot(filename: Optional[str] = None) -> Dict[str, Any]:
     out_path = out_dir / safe_name
 
     if IS_WINDOWS:
-        escaped = str(out_path).replace("'", "''")
+        # Pass output path via environment variable to avoid PowerShell string interpolation
+        env = {**os.environ, "AURA_SCREENSHOT_PATH": str(out_path)}
         ps_script = (
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
             "$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
             "$bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height; "
             "$graphics = [System.Drawing.Graphics]::FromImage($bmp); "
             "$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size); "
-            f"$bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); "
+            "$bmp.Save($env:AURA_SCREENSHOT_PATH, [System.Drawing.Imaging.ImageFormat]::Png); "
             "$graphics.Dispose(); $bmp.Dispose();"
         )
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], capture_output=True, text=True, timeout=10)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], env=env, capture_output=True, text=True, timeout=10)
         if res.returncode == 0 and out_path.exists():
             return {"status": "CAPTURED", "filePath": str(out_path), "sizeBytes": out_path.stat().st_size}
         return {"status": "FAILED", "error": res.stderr.strip() or "Screenshot capture failed."}
@@ -702,12 +718,21 @@ def capture_screenshot(filename: Optional[str] = None) -> Dict[str, Any]:
 def send_keyboard_keys(keys: str) -> Dict[str, Any]:
     if not IS_WINDOWS:
         return {"status": "UNSUPPORTED", "error": "Keyboard automation only implemented for Windows."}
-    escaped = keys.replace("'", "''")
+    if not keys:
+        return {"status": "INVALID", "error": "Keys input is required."}
+    # Read keys from stdin so arbitrary quotes/characters are never interpolated into PowerShell code
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms; "
-        f"[System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
+        "$k = [Console]::In.ReadToEnd(); "
+        "[System.Windows.Forms.SendKeys]::SendWait($k)"
     )
-    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=5)
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        input=keys,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
     return {"status": "SENT" if res.returncode == 0 else "FAILED", "error": res.stderr.strip()}
 
 

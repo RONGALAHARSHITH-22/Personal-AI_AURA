@@ -8,7 +8,8 @@ import {
   Search,
   Wrench,
 } from 'lucide-react';
-import { auraApi } from '../services/AuraApi';
+import { auraApi, deviceControlDisabled } from '../services/AuraApi';
+import HealthAlertDialog from '../components/HealthAlertDialog';
 
 export default function DeviceControlPage({ onRunTool, onStopAll }) {
   const [telemetry, setTelemetry] = useState(null);
@@ -19,19 +20,47 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [folderName, setFolderName] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [capabilities, setCapabilities] = useState([]);
+  const [capSearch, setCapSearch] = useState('');
+  const [capLevel, setCapLevel] = useState('ALL');
+  const [scanning, setScanning] = useState(false);
+  const [latestScan, setLatestScan] = useState(null);
+  const [showScanDialog, setShowScanDialog] = useState(false);
+
+  const handleScanDevice = async () => {
+    if (scanning) return;
+    setScanning(true);
+    setStatusMsg('Running read-only health, security, driver, and system scan…');
+    try {
+      const res = await auraApi.deviceScan();
+      setLatestScan(res);
+      const activeCount = res.summary?.active ?? 0;
+      setStatusMsg(`Scan complete: ${activeCount} active finding(s).`);
+      if (activeCount > 0) setShowScanDialog(true);
+      loadAll();
+    } catch (err) {
+      setStatusMsg(`Scan failed: ${err?.message || 'unknown error'}`);
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const loadAll = async () => {
     try {
-      const [sys, h, inc, aud] = await Promise.all([
+      const [sys, h, inc, aud, caps, sc] = await Promise.all([
         auraApi.systemInfo(),
         auraApi.fullHealth(),
         auraApi.incidents(),
         auraApi.auditLogs(),
+        auraApi.deviceCapabilities(),
+        auraApi.deviceScanLatest().catch(() => ({ scan: null })),
       ]);
       setTelemetry(sys);
       setHealth(h);
       setIncidents(inc.incidents || []);
       setAuditLogs(aud.logs || []);
+      setCapabilities(caps.capabilities || []);
+      if (sc?.scan) setLatestScan(sc.scan);
     } catch (_e) {}
   };
 
@@ -64,6 +93,16 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
           <p className="muted">Operate your computer with READ / CONTROL / ADMIN permissions and monitor self-healing status.</p>
         </div>
         <div className="row">
+          {!deviceControlDisabled && (
+            <button className="btn btn-primary" disabled={scanning} onClick={handleScanDevice}>
+              <Shield size={14} /> {scanning ? 'Scanning…' : 'Scan Device'}
+            </button>
+          )}
+          {latestScan?.summary?.active > 0 && (
+            <button className="btn" onClick={() => setShowScanDialog(true)}>
+              {latestScan.summary.active} Finding(s)
+            </button>
+          )}
           <button className="btn" onClick={loadAll}>
             <RefreshCw size={14} /> Refresh
           </button>
@@ -72,6 +111,27 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
           </button>
         </div>
       </div>
+
+      {showScanDialog && latestScan?.findings && (
+        <HealthAlertDialog
+          findings={latestScan.findings}
+          onClose={() => setShowScanDialog(false)}
+          onResolved={async () => {
+            const sc = await auraApi.deviceScanLatest().catch(() => ({ scan: null }));
+            if (sc?.scan) setLatestScan(sc.scan);
+            loadAll();
+          }}
+        />
+      )}
+
+      {deviceControlDisabled && (
+        <div className="card" style={{ borderColor: 'var(--warn)', background: 'var(--warn-soft)' }}>
+          <strong>Desktop build required for device control.</strong>
+          <div className="muted" style={{ color: 'var(--text)', marginTop: 4 }}>
+            This hosted web preview does not control your local Windows device. Install the AURA Windows desktop app to enable device tools.
+          </div>
+        </div>
+      )}
 
       {statusMsg && (
         <div className="card" style={{ padding: '10px 14px', borderColor: 'var(--accent)' }}>
@@ -102,6 +162,8 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
       </div>
 
       {/* Permission-tiered Actions */}
+      {!deviceControlDisabled && (
+      <>
       <div className="card">
         <div className="card-title">
           <span className="row">
@@ -241,6 +303,8 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
       </div>
 
       {/* System Health & Self-Healing */}
+      </>
+      )}
       <div className="card">
         <div className="card-title">
           <span className="row">
@@ -304,6 +368,36 @@ export default function DeviceControlPage({ onRunTool, onStopAll }) {
               </div>
             ))
           )}
+        </div>
+      </div>
+
+      {/* Capability Manifest (Module A5) */}
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="card-title" style={{ marginBottom: 0 }}>
+          <span>Capability Manifest ({capabilities.length})</span>
+          <select className="select" style={{ width: 'auto' }} value={capLevel} onChange={(e) => setCapLevel(e.target.value)}>
+            <option value="ALL">All levels</option>
+            <option value="READ">READ</option>
+            <option value="CONTROL">CONTROL</option>
+            <option value="SYSTEM">SYSTEM</option>
+            <option value="ADMIN">ADMIN</option>
+          </select>
+        </div>
+        <input className="input" value={capSearch} onChange={(e) => setCapSearch(e.target.value)} placeholder="Search capabilities (e.g. ping, service, window)…" />
+        <div className="table-list" style={{ maxHeight: 220, overflowY: 'auto' }}>
+          {capabilities
+            .filter((c) => (capLevel === 'ALL' || c.level === capLevel) && (!capSearch.trim() || c.name.toLowerCase().includes(capSearch.toLowerCase()) || c.description.toLowerCase().includes(capSearch.toLowerCase())))
+            .map((c) => (
+              <div key={c.name} className="list-item">
+                <div>
+                  <div style={{ fontWeight: 500 }}>{c.name} {c.dry_run ? <span className="muted">(dry-run)</span> : null}</div>
+                  <div className="muted">{c.description}</div>
+                </div>
+                <span className={c.level === 'ADMIN' ? 'badge badge-admin' : c.level === 'SYSTEM' ? 'badge badge-warn' : c.level === 'CONTROL' ? 'badge badge-control' : 'badge badge-read'}>
+                  {c.level}
+                </span>
+              </div>
+            ))}
         </div>
       </div>
 

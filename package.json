@@ -1,5 +1,7 @@
 {
   "name": "aura-hologram-companion",
+  "description": "AURA — voice-first personal AI desktop assistant with permission-gated Windows control, persistent memory, and self-healing diagnostics.",
+  "author": "Harshith",
   "private": true,
   "version": "1.1.0",
   "main": "electron/main.cjs",
@@ -9,23 +11,21 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
+    "prebuild:icon": "node scripts/make_ico.cjs",
     "desktop": "npm run build && electron .",
-    "desktop:dev": "electron ."
+    "desktop:dev": "electron .",
+    "dist": "npm run prebuild:icon && npm run build && electron-builder --win --x64",
+    "dist:signed": "npm run prebuild:icon && npm run build && electron-builder --win --x64 -c.win.signExecutable=true",
+    "dist:portable": "npm run prebuild:icon && npm run build && electron-builder --win portable --x64"
   },
   "dependencies": {
-    "@react-three/drei": "^9.105.6",
-    "@react-three/fiber": "^8.16.6",
-    "canvas-confetti": "^1.9.4",
-    "framer-motion": "^11.2.10",
     "lucide-react": "^0.395.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "three": "^0.165.0"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
-    "@types/three": "^0.165.0",
     "@vitejs/plugin-react": "^4.3.0",
     "electron": "^45.8.3",
     "vite": "^5.2.11"
