@@ -1,11 +1,45 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ShieldAlert, Check, X } from 'lucide-react';
 
 export default function ApprovalDialog({ request }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setBusy(false);
+    setError('');
+  }, [request?.step?.id, request]);
+
+  useEffect(() => {
+    if (!request) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        request.onDeny?.();
+        request.onClose?.();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [request]);
+
   if (!request || !request.step) return null;
-  const { step, onApprove, onDeny } = request;
+  const { step, onApprove, onDeny, onClose } = request;
   const perm = (step.permission || 'ADMIN').toUpperCase();
   const badgeClass = perm === 'ADMIN' ? 'badge badge-admin' : perm === 'CONTROL' ? 'badge badge-control' : 'badge badge-read';
+
+  const handleAction = async (fn) => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await fn?.();
+    } catch (err) {
+      setError(err?.message || 'Action failed.');
+    } finally {
+      setBusy(false);
+      onClose?.();
+    }
+  };
 
   return (
     <div className="modal-backdrop">
@@ -32,11 +66,17 @@ export default function ApprovalDialog({ request }) {
           </div>
         </div>
 
+        {error && (
+          <div className="muted" style={{ color: 'var(--danger)', fontSize: 12 }}>
+            {error}
+          </div>
+        )}
+
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
-          <button className="btn" onClick={onDeny}>
+          <button className="btn" disabled={busy} onClick={() => handleAction(onDeny)}>
             <X size={14} /> Deny
           </button>
-          <button className="btn btn-primary" onClick={onApprove}>
+          <button className="btn btn-primary" disabled={busy} onClick={() => handleAction(onApprove)}>
             <Check size={14} /> Allow
           </button>
         </div>

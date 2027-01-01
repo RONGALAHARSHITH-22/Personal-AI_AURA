@@ -13,7 +13,7 @@ import {
   X,
   Minimize2,
 } from 'lucide-react';
-import { auraApi } from './services/AuraApi';
+import { auraApi, setUserAuthToken } from './services/AuraApi';
 import { speechService } from './services/SpeechService';
 import { taskRunner } from './services/TaskRunner';
 
@@ -23,6 +23,8 @@ import ConversationsPage from './pages/ConversationsPage';
 import TasksPage from './pages/TasksPage';
 import DeviceControlPage from './pages/DeviceControlPage';
 import MemoryPage from './pages/MemoryPage';
+import OnboardingPage from './pages/OnboardingPage';
+import LoginPage from './pages/LoginPage';
 import SettingsPage from './pages/SettingsPage';
 import ApprovalDialog from './components/ApprovalDialog';
 
@@ -64,6 +66,13 @@ const NAV_ITEMS = [
 
 export default function App() {
   const isDesktop = typeof window !== 'undefined' && Boolean(window.auraDesktop?.isDesktop);
+  const isElevated = typeof window !== 'undefined' && Boolean(window.auraConfig?.isElevated);
+  const [elevatedBannerDismissed, setElevatedBannerDismissed] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    if (window.auraConfig?.isPackaged) return !window.auraConfig.firstRunComplete;
+    return false;
+  });
   // Default to Version 3.0 Workspace; 3.5 Floating Companion is opt-in
   const [viewMode, setViewMode] = useState('workspace'); // 'workspace' | 'companion'
   const [page, setPage] = useState('home');
@@ -97,9 +106,21 @@ export default function App() {
   const [isExecuting, setIsExecuting] = useState(false);
   const [flashState, setFlashState] = useState(''); // 'success' | 'error' | ''
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [speechError, setSpeechError] = useState('');
+  const [localSttStatus, setLocalSttStatus] = useState(null);
 
   const [activeTask, setActiveTask] = useState(null);
   const [approvalRequest, setApprovalRequest] = useState(null);
+  const [emotionLabel, setEmotionLabel] = useState('neutral');
+  const [authState, setAuthState] = useState({ checked: false, auth_enabled: false, setup_required: true, authenticated: true, user: null });
+  const [showAuthSetup, setShowAuthSetup] = useState(false);
+
+  useEffect(() => {
+    auraApi
+      .authStatus()
+      .then((st) => setAuthState({ checked: true, ...st }))
+      .catch(() => setAuthState((prev) => ({ ...prev, checked: true })));
+  }, []);
 
   const messagesRef = useRef(messages);
   const convIdRef = useRef(conversationId);
@@ -107,6 +128,7 @@ export default function App() {
   const apiKeyRef = useRef(apiKey);
   const fallbackApiKeyRef = useRef(fallbackApiKey);
   const approvalRef = useRef(approvalRequest);
+  const pendingResumeRef = useRef(null);
 
   messagesRef.current = messages;
   convIdRef.current = conversationId;
@@ -121,6 +143,10 @@ export default function App() {
   };
 
   // Derive one of the 8 expressive character states
+  // Only show "speaking" when speechSynthesis actually reports speaking/pending
+  const synthActive = typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking || window.speechSynthesis?.pending);
+  const effectiveSpeaking = isSpeaking && synthActive;
+
   const characterState = flashState
     ? flashState
     : approvalRequest
@@ -129,18 +155,26 @@ export default function App() {
     ? 'executing'
     : isThinking
     ? 'thinking'
-    : isSpeaking
+    : effectiveSpeaking
     ? 'speaking'
     : isListening
     ? 'listening'
     : 'idle';
 
+  const needsLocalStt =
+    (isDesktop && settings.sttEngine !== 'webspeech') || settings.sttEngine === 'local';
+  const voiceSetupRequired = Boolean(
+    needsLocalStt && localSttStatus && !localSttStatus.modelReady
+  );
+
   const homeState = isExecuting
     ? 'executing'
     : isThinking
     ? 'thinking'
-    : isSpeaking
+    : effectiveSpeaking
     ? 'speaking'
+    : voiceSetupRequired
+    ? 'idle'
     : isListening
     ? 'listening'
     : 'idle';
@@ -162,6 +196,18 @@ export default function App() {
   useEffect(() => {
     speechService.applyConfig(settings);
   }, [settings]);
+
+  // Refresh Local STT status whenever desktop/local STT is active or model size changes
+  useEffect(() => {
+    if (!needsLocalStt || !backendOnline) {
+      if (!needsLocalStt) setLocalSttStatus(null);
+      return;
+    }
+    auraApi
+      .sttStatus(settings.sttModelSize || 'base')
+      .then((st) => setLocalSttStatus(st))
+      .catch(() => {});
+  }, [needsLocalStt, backendOnline, settings.sttModelSize, page]);
 
   // Load persisted settings, periodic health & quiet proactive checks
   useEffect(() => {
@@ -216,6 +262,8 @@ export default function App() {
       setIsMuted(Boolean(meta.isMuted));
     };
     speechService.onInterimTranscript = (txt) => setInterimTranscript(txt);
+    speechService.onError = (msg) => setSpeechError(msg || '');
+    speechService.onLocalSttStatus = (st) => setLocalSttStatus(st);
     speechService.onWakeWord = () => {
       speechService.speak(settingsRef.current.language === 'te-IN' ? 'చెప్పండి, నేను వింటున్నాను.' : "Yes? I'm listening.");
     };
@@ -242,7 +290,29 @@ export default function App() {
       setActiveTask(task);
       setIsExecuting(task.status === 'running' || task.status === 'waiting_approval');
     };
-    taskRunner.onRequireApproval = (req) => setApprovalRequest(req);
+    taskRunner.onRequireApproval = (req) => {
+      setApprovalRequest({
+        ...req,
+        onApprove: () => {
+          try {
+            req.onApprove();
+          } finally {
+            setApprovalRequest(null);
+          }
+        },
+        onDeny: () => {
+          try {
+            req.onDeny();
+          } finally {
+            setApprovalRequest(null);
+          }
+        },
+        onClose: () => {
+          req.onClose?.();
+          setApprovalRequest(null);
+        },
+      });
+    };
 
     return () => {
       speechService.stopListening();
@@ -250,11 +320,15 @@ export default function App() {
     };
   }, []);
 
-  const appendAssistantReply = (text, kind = '') => {
+  const appendAssistantReply = (text, kind = '', prosody = null) => {
     setLastReply(text);
     setMessages((prev) => [...prev, { id: `a_${Date.now()}`, role: 'assistant', content: text }]);
     if (kind) triggerFlash(kind);
-    speechService.speak(text);
+    if (prosody) {
+      speechService.speakWithProsody(text, prosody);
+    } else {
+      speechService.speak(text);
+    }
   };
 
   const handleSendMessage = async (text) => {
@@ -265,6 +339,35 @@ export default function App() {
       return;
     }
 
+    // Handle verbal/text response to "Resume <task>?" after an interrupt
+    if (pendingResumeRef.current) {
+      const pending = pendingResumeRef.current;
+      const decisionRes = await auraApi.parseVerbalApproval(clean).catch(() => ({ decision: '' }));
+      if (decisionRes.decision === 'approve') {
+        pendingResumeRef.current = null;
+        await auraApi.tasksResume(pending.taskId).catch(() => {});
+        appendAssistantReply(`Resuming ${pending.title}.`, 'success');
+        return;
+      }
+      if (decisionRes.decision === 'deny' || decisionRes.decision === 'cancel') {
+        pendingResumeRef.current = null;
+        appendAssistantReply(`Okay, keeping ${pending.title} paused.`);
+        return;
+      }
+      pendingResumeRef.current = null;
+    }
+
+    // If a background task is actively running, pause cleanly between steps before answering
+    let pausedTask = null;
+    try {
+      const os = await auraApi.orchestratorStatus();
+      const active = (os.activeTasks || [])[0];
+      if (active) {
+        await auraApi.tasksPause(active.taskId);
+        pausedTask = { taskId: active.taskId, title: active.title || `Task #${active.taskId}` };
+      }
+    } catch (_e) {}
+
     const userMsg = { id: `u_${Date.now()}`, role: 'user', content: clean };
     const nextHistory = [...messagesRef.current, userMsg];
     setMessages(nextHistory);
@@ -272,7 +375,7 @@ export default function App() {
 
     try {
       const s = settingsRef.current;
-      const res = await auraApi.chat({
+      const chatPayload = {
         conversationId: convIdRef.current,
         messages: nextHistory.slice(-12).map((m) => ({ role: m.role, content: m.content })),
         provider: s.provider,
@@ -282,17 +385,64 @@ export default function App() {
         fallbackModel: s.fallbackModel,
         fallbackApiKey: fallbackApiKeyRef.current || undefined,
         ollamaUrl: s.ollamaUrl,
-      });
+      };
+
+      // Use SSE streaming + sentence-buffered barge-in TTS when local Ollama is selected
+      if (s.provider === 'ollama') {
+        const streamMsgId = `a_${Date.now()}`;
+        let streamedText = '';
+        let meta = null;
+
+        await speechService.streamWithBargeIn(
+          (onEvt, signal) => auraApi.chatStream(chatPayload, onEvt, signal),
+          (evt) => {
+            if (evt.conversationId) setConversationId(evt.conversationId);
+            if (evt.type === 'meta') {
+              meta = evt;
+              setBackendOnline(true);
+              setIsThinking(false);
+            } else if (evt.type === 'token' && evt.text) {
+              streamedText += evt.text;
+              setLastReply(streamedText);
+              setMessages((prev) => {
+                const idx = prev.findIndex((m) => m.id === streamMsgId);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], content: streamedText };
+                  return next;
+                }
+                return [...prev, { id: streamMsgId, role: 'assistant', content: streamedText }];
+              });
+            } else if (evt.type === 'done' && evt.emotion?.label) {
+              setEmotionLabel(evt.emotion.label);
+            }
+          }
+        );
+
+        setIsThinking(false);
+        if (meta && (meta.mode === 'tool' || meta.mode === 'task') && Array.isArray(meta.steps) && meta.steps.length > 0) {
+          const outcome = await taskRunner.runSteps(clean, meta.steps, 'router');
+          appendAssistantReply(outcome.spoken || streamedText, outcome.ok ? 'success' : 'error');
+        }
+        return;
+      }
+
+      const res = await auraApi.chat(chatPayload);
 
       setBackendOnline(true);
       if (res.conversationId) setConversationId(res.conversationId);
+      if (res.emotion?.label) setEmotionLabel(res.emotion.label);
       setIsThinking(false);
 
       if ((res.mode === 'tool' || res.mode === 'task') && Array.isArray(res.steps) && res.steps.length > 0) {
         const outcome = await taskRunner.runSteps(clean, res.steps, 'router');
-        appendAssistantReply(outcome.spoken || res.content, outcome.ok ? 'success' : 'error');
+        const resumeSuffix = pausedTask ? ` Resume ${pausedTask.title}?` : '';
+        if (pausedTask) pendingResumeRef.current = pausedTask;
+        appendAssistantReply((outcome.spoken || res.content) + resumeSuffix, outcome.ok ? 'success' : 'error', res.prosody);
       } else {
-        appendAssistantReply(res.content);
+        const resumeSuffix = pausedTask ? ` Resume ${pausedTask.title}?` : '';
+        if (pausedTask) pendingResumeRef.current = pausedTask;
+        appendAssistantReply(res.content + resumeSuffix, '', res.prosody);
       }
     } catch (_err) {
       setBackendOnline(false);
@@ -305,15 +455,20 @@ export default function App() {
     setIsThinking(true);
     try {
       const s = settingsRef.current;
-      const plan = await auraApi.planTask({
-        task: goalText,
-        provider: s.provider,
-        apiKey: apiKeyRef.current || undefined,
-        model: s.model,
-        ollamaUrl: s.ollamaUrl,
-      });
+      const outcome = await taskRunner.planAndRun(
+        goalText,
+        {
+          provider: s.provider,
+          apiKey: apiKeyRef.current || undefined,
+          model: s.model,
+          ollamaUrl: s.ollamaUrl,
+          fallbackProvider: s.fallbackProvider,
+          fallbackModel: s.fallbackModel,
+          fallbackApiKey: fallbackApiKeyRef.current || undefined,
+        },
+        () => setIsThinking(false)
+      );
       setIsThinking(false);
-      const outcome = await taskRunner.runSteps(goalText, plan.steps || [], plan.planner || 'router');
       appendAssistantReply(outcome.spoken, outcome.ok ? 'success' : 'error');
       return outcome;
     } catch (err) {
@@ -340,7 +495,8 @@ export default function App() {
   };
 
   const handleStopAll = async () => {
-    speechService.stopSpeaking();
+    speechService.abortBargeIn();
+    setIsSpeaking(false);
     await taskRunner.stopAll();
     setIsThinking(false);
     setIsExecuting(false);
@@ -403,11 +559,36 @@ export default function App() {
 
   const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
 
+  if (showAuthSetup || (authState.checked && authState.auth_enabled && !authState.authenticated)) {
+    return (
+      <LoginPage
+        setupRequired={showAuthSetup || authState.setup_required}
+        onCancel={showAuthSetup ? () => setShowAuthSetup(false) : undefined}
+        onAuthenticated={(user) => {
+          setShowAuthSetup(false);
+          setAuthState({ checked: true, auth_enabled: true, setup_required: false, authenticated: true, user });
+        }}
+      />
+    );
+  }
+
+  if (showOnboarding) {
+    return (
+      <OnboardingPage
+        onComplete={(prefs) => {
+          setSettings((prev) => ({ ...prev, ...prefs }));
+          setShowOnboarding(false);
+        }}
+      />
+    );
+  }
+
   if (viewMode === 'companion') {
     return (
       <>
         <AmbientCompanion
           state={characterState}
+          emotionLabel={emotionLabel}
           characterScale={settings.companionSize || 0.85}
           locale={settings.speechLocale || settings.language || 'en-IN'}
           isListening={isListening}
@@ -472,6 +653,33 @@ export default function App() {
       </aside>
 
       <div className="main-area">
+        {isElevated && !elevatedBannerDismissed && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              padding: '7px 16px',
+              background: 'var(--danger-soft)',
+              borderBottom: '1px solid var(--danger)',
+              color: 'var(--danger)',
+              fontSize: 12,
+              fontWeight: 500,
+            }}
+          >
+            <span>
+              AURA is running as administrator — any mistake has full system impact. Emergency STOP (Ctrl+Shift+X) still works.
+            </span>
+            <button
+              className="btn"
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => setElevatedBannerDismissed(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         <header className="topbar">
           <span style={{ fontWeight: 600 }}>
             {NAV_ITEMS.find((n) => n.id === page)?.label || 'Home'}
@@ -513,8 +721,16 @@ export default function App() {
               messages={messages}
               assistantState={homeState}
               isListening={isListening}
+              isMuted={isMuted}
+              wakeWordEnabled={Boolean(settings.wakeWordEnabled)}
+              speechError={speechError}
+              isDesktop={isDesktop}
+              sttSupported={speechService.isSupported}
+              voiceSetupRequired={voiceSetupRequired}
+              localSttStatus={localSttStatus}
               interimTranscript={interimTranscript}
               onToggleMic={() => speechService.toggleListening()}
+              onOpenVoiceSetup={() => setPage('settings')}
               onSendMessage={handleSendMessage}
               onStopAll={handleStopAll}
               onClearChat={() => {
@@ -552,8 +768,18 @@ export default function App() {
               settings={settings}
               apiKey={apiKey}
               fallbackApiKey={fallbackApiKey}
+              authUser={authState.user}
+              authEnabled={authState.auth_enabled}
+              onSetupAuth={() => setShowAuthSetup(true)}
+              onLogout={async () => {
+                await auraApi.authLogout().catch(() => {});
+                setUserAuthToken('');
+                setAuthState((prev) => ({ ...prev, authenticated: false, user: null }));
+              }}
               onSave={handleSaveSettings}
+              onSttStatusChange={(st) => setLocalSttStatus(st)}
               onSwitchToCompanion={() => handleSwitchViewMode('companion')}
+              onRerunOnboarding={() => setShowOnboarding(true)}
             />
           )}
         </main>

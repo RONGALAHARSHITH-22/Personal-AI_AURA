@@ -1,18 +1,31 @@
 import React from 'react';
 
+const EMOTION_TO_STATE = {
+  neutral: 'idle',
+  calm: 'idle',
+  happy: 'success',
+  excited: 'success',
+  curious: 'thinking',
+  focused: 'executing',
+  concerned: 'error',
+  apologetic: 'waiting',
+};
+
 /**
  * Lightweight 2D monochrome animated character representing AURA's state.
  * States: idle | listening | thinking | speaking | executing | waiting | error | success
  */
-export default function AuraCharacter({ state = 'idle', size = 112, onClick }) {
-  const s = (state || 'idle').toLowerCase();
+export default function AuraCharacter({ state = 'idle', emotionLabel = '', size = 112, onClick }) {
+  const raw = (state || 'idle').toLowerCase();
+  const s = raw === 'idle' && emotionLabel && EMOTION_TO_STATE[emotionLabel] ? EMOTION_TO_STATE[emotionLabel] : raw;
+  const softened = emotionLabel === 'concerned' || emotionLabel === 'apologetic';
 
   return (
     <button
       onClick={onClick}
       className={`aura-char-btn aura-state-${s}`}
-      style={{ width: size, height: size }}
-      title={`Aura — ${s.toUpperCase()} (click to talk / stop speaking)`}
+      style={{ width: size, height: size, opacity: softened ? 0.85 : 1 }}
+      title={`Aura — ${s.toUpperCase()}${emotionLabel ? ` (${emotionLabel})` : ''} (click to talk / stop speaking)`}
       aria-label={`Aura status ${s}`}
     >
       <svg

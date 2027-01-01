@@ -41,6 +41,22 @@ class TaskRunner {
     } catch (_e) {}
   }
 
+  /** Optional helper that plans via local Ollama (with cloud fallback) and streams status updates. */
+  async planAndRun(goalText, aiConfig = {}, onPlanReady = null) {
+    const plan = await auraApi.planTask({
+      task: goalText,
+      provider: aiConfig.provider,
+      apiKey: aiConfig.apiKey || undefined,
+      model: aiConfig.model,
+      ollamaUrl: aiConfig.ollamaUrl,
+      fallbackProvider: aiConfig.fallbackProvider,
+      fallbackModel: aiConfig.fallbackModel,
+      fallbackApiKey: aiConfig.fallbackApiKey || undefined,
+    });
+    if (onPlanReady) onPlanReady(plan);
+    return this.runSteps(goalText, plan.steps || [], plan.planner || 'router');
+  }
+
   async runSteps(title, steps, planner = 'router') {
     await this.resetStop();
     this.activeTask = {
@@ -149,14 +165,21 @@ class TaskRunner {
 
   _requestApproval(step) {
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (allowed) => {
+        if (settled) return;
+        settled = true;
+        resolve(allowed);
+      };
       if (this.onRequireApproval) {
         this.onRequireApproval({
           step,
-          onApprove: () => resolve(true),
-          onDeny: () => resolve(false),
+          onApprove: () => done(true),
+          onDeny: () => done(false),
+          onClose: () => done(false),
         });
       } else {
-        resolve(window.confirm(`Allow ${step.permission} action?\n\n${step.description}`));
+        done(window.confirm(`Allow ${step.permission} action?\n\n${step.description}`));
       }
     });
   }

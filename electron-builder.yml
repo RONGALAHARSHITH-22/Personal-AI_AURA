@@ -1,0 +1,54 @@
+appId: com.harshith.aura
+productName: AURA
+copyright: Copyright © 2026 AURA
+
+directories:
+  output: release
+  buildResources: build
+
+asar: true
+asarUnpack:
+  - "resources/python/**"
+  - "resources/backend/**"
+
+files:
+  - "electron/**"
+  - "package.json"
+
+extraResources:
+  - from: "resources/python"
+    to: "python"
+  - from: "backend"
+    to: "backend"
+    filter:
+      - "*.py"
+      - "eval_data.json"
+      - "requirements.txt"
+  - from: "dist"
+    to: "dist"
+  - from: "public/alya_anime_waifu.png"
+    to: "alya_anime_waifu.png"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: "AURA-${version}-${arch}.${ext}"
+  requestedExecutionLevel: asInvoker
+  # Skip only code signing while keeping icon and executable version metadata applied
+  signExecutable: false
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AURA
+  deleteAppDataOnUninstall: false
+  include: build/installer.nsh
+
+portable:
+  artifactName: "AURA-${version}-${arch}-portable.${ext}"

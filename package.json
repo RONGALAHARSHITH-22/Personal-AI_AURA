@@ -1,5 +1,7 @@
 {
   "name": "aura-hologram-companion",
+  "description": "AURA — voice-first personal AI desktop assistant with permission-gated Windows control, persistent memory, and self-healing diagnostics.",
+  "author": "Harshith",
   "private": true,
   "version": "1.1.0",
   "main": "electron/main.cjs",
@@ -9,8 +11,12 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
+    "prebuild:icon": "node scripts/make_ico.cjs",
     "desktop": "npm run build && electron .",
-    "desktop:dev": "electron ."
+    "desktop:dev": "electron .",
+    "dist": "npm run prebuild:icon && npm run build && electron-builder --win --x64",
+    "dist:signed": "npm run prebuild:icon && npm run build && electron-builder --win --x64 -c.win.signExecutable=true",
+    "dist:portable": "npm run prebuild:icon && npm run build && electron-builder --win portable --x64"
   },
   "dependencies": {
     "lucide-react": "^0.395.0",

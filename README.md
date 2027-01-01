@@ -42,7 +42,15 @@ A lightweight, monochrome, desktop-native voice-first AI companion for Windows w
 
 ## Quick Start
 
-### Desktop App (Recommended)
+### Windows Desktop Installer (`.exe`)
+See [docs/installation.md](docs/installation.md) for end-user install steps, data locations (`%APPDATA%\AURA\`), SmartScreen/UIPI notes, and building the NSIS/portable installer:
+```powershell
+.\scripts\fetch_python.ps1
+.\scripts\install_deps.ps1
+npm run dist
+```
+
+### Desktop App (Development)
 ```powershell
 npm install
 npm run desktop

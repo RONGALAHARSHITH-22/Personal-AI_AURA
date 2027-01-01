@@ -18,8 +18,12 @@ except ImportError:
     psutil = None
 
 IS_WINDOWS = platform.system().lower() == "windows"
+_ENV_DATA_DIR = os.environ.get("AURA_DATA_DIR", "").strip()
 ARTIFACTS_DIR = Path(
-    os.environ.get("AURA_ARTIFACTS_DIR", Path(__file__).resolve().parent.parent / "artifacts")
+    os.environ.get(
+        "AURA_ARTIFACTS_DIR",
+        (Path(_ENV_DATA_DIR) / "artifacts") if _ENV_DATA_DIR else (Path(__file__).resolve().parent.parent / "artifacts"),
+    )
 ).resolve()
 
 # Emergency STOP event checked before every operation and multi-step stage
@@ -522,20 +526,28 @@ def launch_application(app_name: str, args: Optional[List[str]] = None) -> Dict[
 
 
 def terminate_application(process_name: str) -> Dict[str, Any]:
-    name = process_name.strip()
+    name = str(process_name).strip()
     if not name:
-        return {"status": "INVALID", "error": "Process name is required."}
-    if IS_WINDOWS and not name.lower().endswith(".exe"):
-        name = f"{name}.exe"
-    if IS_WINDOWS:
-        res = subprocess.run(["taskkill", "/IM", name, "/F"], capture_output=True, text=True, timeout=10)
+        return {"status": "INVALID", "error": "Process name or PID is required."}
+    if not IS_WINDOWS:
+        return {"status": "UNSUPPORTED", "error": "Process termination only implemented for Windows."}
+    if name.isdigit():
+        res = subprocess.run(["taskkill", "/PID", name, "/F"], capture_output=True, text=True, timeout=10)
         return {
             "status": "TERMINATED" if res.returncode == 0 else "FAILED",
-            "processName": name,
+            "pid": int(name),
             "stdout": res.stdout.strip(),
             "stderr": res.stderr.strip(),
         }
-    return {"status": "UNSUPPORTED", "error": "Process termination only implemented for Windows."}
+    if not name.lower().endswith(".exe"):
+        name = f"{name}.exe"
+    res = subprocess.run(["taskkill", "/IM", name, "/F"], capture_output=True, text=True, timeout=10)
+    return {
+        "status": "TERMINATED" if res.returncode == 0 else "FAILED",
+        "processName": name,
+        "stdout": res.stdout.strip(),
+        "stderr": res.stderr.strip(),
+    }
 
 
 def _resolve_folder(location: Optional[str]) -> Path:

@@ -8,6 +8,7 @@ import AuraCharacter from './AuraCharacter';
  */
 export default function AmbientCompanion({
   state = 'idle',
+  emotionLabel = '',
   characterScale = 0.82,
   locale = 'en-IN',
   isListening = false,
@@ -56,7 +57,7 @@ export default function AmbientCompanion({
       <div className="imsg-header">
         <div className="imsg-header-left">
           <div className="imsg-avatar-wrap">
-            <AuraCharacter state={state} size={charSize} onClick={onToggleMic} />
+            <AuraCharacter state={state} emotionLabel={emotionLabel} size={charSize} onClick={onToggleMic} />
           </div>
           <div className="imsg-identity">
             <div className="imsg-name-row">

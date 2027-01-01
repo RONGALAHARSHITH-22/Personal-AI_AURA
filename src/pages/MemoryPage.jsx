@@ -98,6 +98,7 @@ export default function MemoryPage({ memoryEnabled, onToggleMemory }) {
                   <div className="row" style={{ marginBottom: 4 }}>
                     <strong>{m.key}</strong>
                     <span className="badge badge-muted">{m.category}</span>
+                    {m.task_id ? <span className="badge badge-read">Task #{m.task_id}</span> : null}
                   </div>
                   {editingId === m.id ? (
                     <input className="input" value={editVal} onChange={(e) => setEditVal(e.target.value)} />

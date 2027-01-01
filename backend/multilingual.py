@@ -92,11 +92,19 @@ def is_mixed_language(text: str) -> bool:
     return has_te and has_en
 
 
+_ACTION_VERB_LOOKAHEAD = (
+    r"(?:open|launch|close|kill|check|get|show|list|take|capture|find|search|"
+    r"create|make|focus|switch|minimize|increase|decrease|lower|turn|mute|unmute|"
+    r"play|pause|resume|next|skip|previous|lock|run|powershell|exec|copy|set|"
+    r"read|calculate|preview|organize|organise|system\s+diagnostics)\b"
+)
+
+
 def split_clauses(text: str) -> List[str]:
-    """Split multi-step instructions across English and Telugu connectors without breaking URLs or filenames."""
+    """Split multi-step instructions across English and Telugu connectors without breaking URLs, filenames, or noun pairs."""
     raw = re.sub(r"^(hey\s+aura|hi\s+aura|ok\s+aura|okay\s+aura|aura)[,\s:]+", "", (text or "").strip(), flags=re.IGNORECASE)
     parts = re.split(
-        r"(?:\.\s+|\btarvatha\b|\btarvata\b|\btharuvaatha\b|\band then\b|\bthen\b|తర్వాత|ఆపై)",
+        rf"(?:\.\s+|\btarvatha\b|\btarvata\b|\btharuvaatha\b|\band then\b|\bthen\b|తర్వాత|ఆపై|\s+(?:and|&)\s+(?={_ACTION_VERB_LOOKAHEAD}))",
         raw,
         flags=re.IGNORECASE,
     )
